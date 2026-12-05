@@ -1,0 +1,4282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Vaigai River Bridge - Madurai, Tamil Nadu 3D Fluid Mechanics & Traffic Simulation</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #9ebcd4;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    #glCanvas, #hudCanvas {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #hudCanvas {
+      pointer-events: auto;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="glCanvas"></canvas>
+  <canvas id="hudCanvas"></canvas>
+
+  <script>
+    "use strict";
+
+    // ============================================================
+    // CANVAS & WEBGL + 2D HUD INITIALIZATION
+    // ============================================================
+    const glCanvas = document.getElementById("glCanvas");
+    const hudCanvas = document.getElementById("hudCanvas");
+    const gl = glCanvas.getContext("webgl", { antialias: true, alpha: false });
+    const ctx = hudCanvas.getContext("2d");
+
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // ============================================================
+    // PROCESSING-COMPATIBLE MATH & COLOR HELPERS
+    // ============================================================
+    const PI = Math.PI;
+    const TWO_PI = Math.PI * 2.0;
+    const HALF_PI = Math.PI * 0.5;
+
+    function constrain(v, minV, maxV) {
+      return v < minV ? minV : (v > maxV ? maxV : v);
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function map(v, inMin, inMax, outMin, outMax) {
+      return outMin + ((v - inMin) / (inMax - inMin)) * (outMax - outMin);
+    }
+
+    function random(minV, maxV) {
+      if (maxV === undefined) {
+        return Math.random() * minV;
+      }
+      return minV + Math.random() * (maxV - minV);
+    }
+
+    function dist(x1, y1, x2, y2) {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    function radians(deg) {
+      return deg * (PI / 180.0);
+    }
+
+    function degrees(rad) {
+      return rad * (180.0 / PI);
+    }
+
+    function nf(val, left, right) {
+      return Number(val).toFixed(right);
+    }
+
+    function color(r, g, b, a = 255) {
+      if (g === undefined) {
+        return { r: r, g: r, b: r, a: 255 };
+      }
+      if (b === undefined) {
+        return { r: r, g: r, b: r, a: g };
+      }
+      return { r: r, g: g, b: b, a: a };
+    }
+
+    function withAlpha(c, a) {
+      return { r: c.r, g: c.g, b: c.b, a: a };
+    }
+
+    function lerpColor(c1, c2, t) {
+      t = constrain(t, 0, 1);
+      return {
+        r: lerp(c1.r, c2.r, t),
+        g: lerp(c1.g, c2.g, t),
+        b: lerp(c1.b, c2.b, t),
+        a: lerp(c1.a, c2.a, t)
+      };
+    }
+
+    function rgbaStr(c, overrideAlpha) {
+      const a = (overrideAlpha !== undefined ? overrideAlpha : c.a) / 255.0;
+      return `rgba(${Math.round(c.r)},${Math.round(c.g)},${Math.round(c.b)},${a.toFixed(3)})`;
+    }
+
+    class PVector {
+      constructor(x = 0, y = 0) {
+        this.x = x;
+        this.y = y;
+      }
+      set(x, y) {
+        this.x = x;
+        this.y = y;
+        return this;
+      }
+      copy() {
+        return new PVector(this.x, this.y);
+      }
+      mag() {
+        return Math.sqrt(this.x * this.x + this.y * this.y);
+      }
+      normalize() {
+        const m = this.mag();
+        if (m > 1e-6) {
+          this.x /= m;
+          this.y /= m;
+        }
+        return this;
+      }
+    }
+
+    // ============================================================
+    // 4x4 MATRIX STACK & WEBGL BATCH RENDERER (P3D EMULATION)
+    // ============================================================
+    const matStack = [];
+    let curMat = new Float32Array(16);
+    let viewMat = new Float32Array(16);
+    let projMat = new Float32Array(16);
+    let vpMat = new Float32Array(16);
+
+    function matIdentity(m) {
+      m[0]=1; m[1]=0; m[2]=0; m[3]=0;
+      m[4]=0; m[5]=1; m[6]=0; m[7]=0;
+      m[8]=0; m[9]=0; m[10]=1; m[11]=0;
+      m[12]=0; m[13]=0; m[14]=0; m[15]=1;
+      return m;
+    }
+
+    function matMultiply(out, a, b) {
+      const a00=a[0], a01=a[1], a02=a[2], a03=a[3];
+      const a10=a[4], a11=a[5], a12=a[6], a13=a[7];
+      const a20=a[8], a21=a[9], a22=a[10], a23=a[11];
+      const a30=a[12], a31=a[13], a32=a[14], a33=a[15];
+
+      let b0=b[0], b1=b[1], b2=b[2], b3=b[3];
+      out[0] = b0*a00 + b1*a10 + b2*a20 + b3*a30;
+      out[1] = b0*a01 + b1*a11 + b2*a21 + b3*a31;
+      out[2] = b0*a02 + b1*a12 + b2*a22 + b3*a32;
+      out[3] = b0*a03 + b1*a13 + b2*a23 + b3*a33;
+
+      b0=b[4]; b1=b[5]; b2=b[6]; b3=b[7];
+      out[4] = b0*a00 + b1*a10 + b2*a20 + b3*a30;
+      out[5] = b0*a01 + b1*a11 + b2*a21 + b3*a31;
+      out[6] = b0*a02 + b1*a12 + b2*a22 + b3*a32;
+      out[7] = b0*a03 + b1*a13 + b2*a23 + b3*a33;
+
+      b0=b[8]; b1=b[9]; b2=b[10]; b3=b[11];
+      out[8] = b0*a00 + b1*a10 + b2*a20 + b3*a30;
+      out[9] = b0*a01 + b1*a11 + b2*a21 + b3*a31;
+      out[10] = b0*a02 + b1*a12 + b2*a22 + b3*a32;
+      out[11] = b0*a03 + b1*a13 + b2*a23 + b3*a33;
+
+      b0=b[12]; b1=b[13]; b2=b[14]; b3=b[15];
+      out[12] = b0*a00 + b1*a10 + b2*a20 + b3*a30;
+      out[13] = b0*a01 + b1*a11 + b2*a21 + b3*a31;
+      out[14] = b0*a02 + b1*a12 + b2*a22 + b3*a32;
+      out[15] = b0*a03 + b1*a13 + b2*a23 + b3*a33;
+      return out;
+    }
+
+    function pushMatrix() {
+      matStack.push(new Float32Array(curMat));
+    }
+
+    function popMatrix() {
+      if (matStack.length > 0) {
+        curMat = matStack.pop();
+      }
+    }
+
+    function translate(x, y, z) {
+      curMat[12] += curMat[0] * x + curMat[4] * y + curMat[8] * z;
+      curMat[13] += curMat[1] * x + curMat[5] * y + curMat[9] * z;
+      curMat[14] += curMat[2] * x + curMat[6] * y + curMat[10] * z;
+      curMat[15] += curMat[3] * x + curMat[7] * y + curMat[11] * z;
+    }
+
+    function scale(sx, sy = sx, sz = sx) {
+      curMat[0] *= sx; curMat[1] *= sx; curMat[2] *= sx; curMat[3] *= sx;
+      curMat[4] *= sy; curMat[5] *= sy; curMat[6] *= sy; curMat[7] *= sy;
+      curMat[8] *= sz; curMat[9] *= sz; curMat[10] *= sz; curMat[11] *= sz;
+    }
+
+    function rotateX(rad) {
+      const s = Math.sin(rad), c = Math.cos(rad);
+      const a10 = curMat[4], a11 = curMat[5], a12 = curMat[6], a13 = curMat[7];
+      const a20 = curMat[8], a21 = curMat[9], a22 = curMat[10], a23 = curMat[11];
+      curMat[4] = a10 * c + a20 * s;
+      curMat[5] = a11 * c + a21 * s;
+      curMat[6] = a12 * c + a22 * s;
+      curMat[7] = a13 * c + a23 * s;
+      curMat[8] = a20 * c - a10 * s;
+      curMat[9] = a21 * c - a11 * s;
+      curMat[10] = a22 * c - a12 * s;
+      curMat[11] = a23 * c - a13 * s;
+    }
+
+    function rotateY(rad) {
+      const s = Math.sin(rad), c = Math.cos(rad);
+      const a00 = curMat[0], a01 = curMat[1], a02 = curMat[2], a03 = curMat[3];
+      const a20 = curMat[8], a21 = curMat[9], a22 = curMat[10], a23 = curMat[11];
+      curMat[0] = a00 * c - a20 * s;
+      curMat[1] = a01 * c - a21 * s;
+      curMat[2] = a02 * c - a22 * s;
+      curMat[3] = a03 * c - a23 * s;
+      curMat[8] = a00 * s + a20 * c;
+      curMat[9] = a01 * s + a21 * c;
+      curMat[10] = a02 * s + a22 * c;
+      curMat[11] = a03 * s + a23 * c;
+    }
+
+    function rotateZ(rad) {
+      const s = Math.sin(rad), c = Math.cos(rad);
+      const a00 = curMat[0], a01 = curMat[1], a02 = curMat[2], a03 = curMat[3];
+      const a10 = curMat[4], a11 = curMat[5], a12 = curMat[6], a13 = curMat[7];
+      curMat[0] = a00 * c + a10 * s;
+      curMat[1] = a01 * c + a11 * s;
+      curMat[2] = a02 * c + a12 * s;
+      curMat[3] = a03 * c + a13 * s;
+      curMat[4] = a10 * c - a00 * s;
+      curMat[5] = a11 * c - a01 * s;
+      curMat[6] = a12 * c - a02 * s;
+      curMat[7] = a13 * c - a03 * s;
+    }
+
+    function setLookAt(out, ex, ey, ez, cx, cy, cz, ux, uy, uz) {
+      let zx = ex - cx, zy = ey - cy, zz = ez - cz;
+      let len = Math.hypot(zx, zy, zz) || 1;
+      zx /= len; zy /= len; zz /= len;
+
+      let xx = uy * zz - uz * zy;
+      let xy = uz * zx - ux * zz;
+      let xz = ux * zy - uy * zx;
+      len = Math.hypot(xx, xy, xz) || 1;
+      xx /= len; xy /= len; xz /= len;
+
+      let yx = zy * xz - zz * xy;
+      let yy = zz * xx - zx * xz;
+      let yz = zx * xy - zy * xx;
+
+      out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+      out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+      out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+      out[12] = -(xx * ex + xy * ey + xz * ez);
+      out[13] = -(yx * ex + yy * ey + yz * ez);
+      out[14] = -(zx * ex + zy * ey + zz * ez);
+      out[15] = 1;
+    }
+
+    // Processing P3D perspective (Y-down world coordinates mapped to top-down screen)
+    function setPerspectiveP3D(out, fovY, aspect, near, far) {
+      const f = 1.0 / Math.tan(fovY * 0.5);
+      const nf = 1.0 / (near - far);
+      out.fill(0);
+      out[0] = f / aspect;
+      out[5] = -f; // Flip Y because Processing world +Y points downward
+      out[10] = (far + near) * nf;
+      out[11] = -1.0;
+      out[14] = 2.0 * far * near * nf;
+    }
+
+    function projectPoint3D(x, y, z) {
+      const m = curMat;
+      const wx = m[0] * x + m[4] * y + m[8] * z + m[12];
+      const wy = m[1] * x + m[5] * y + m[9] * z + m[13];
+      const wz = m[2] * x + m[6] * y + m[10] * z + m[14];
+      const ww = m[3] * x + m[7] * y + m[11] * z + m[15];
+
+      const v = vpMat;
+      const cx = v[0] * wx + v[4] * wy + v[8] * wz + v[12] * ww;
+      const cy = v[1] * wx + v[5] * wy + v[9] * wz + v[13] * ww;
+      const cw = v[3] * wx + v[7] * wy + v[11] * wz + v[15] * ww;
+
+      if (cw <= 0.001) return { x: -9999, y: -9999 };
+      const ndcX = cx / cw;
+      const ndcY = cy / cw;
+      return {
+        x: (ndcX * 0.5 + 0.5) * width,
+        y: (1.0 - (ndcY * 0.5 + 0.5)) * height
+      };
+    }
+
+    function screenX(x, y, z) {
+      return projectPoint3D(x, y, z).x;
+    }
+
+    function screenY(x, y, z) {
+      return projectPoint3D(x, y, z).y;
+    }
+
+    // ============================================================
+    // WEBGL SHADERS & GEOMETRY BATCHERS
+    // ============================================================
+    const VS_SRC = `
+      attribute vec3 aPos;
+      attribute vec3 aNorm;
+      attribute vec4 aCol;
+      uniform mat4 uVP;
+      uniform vec3 uAmbient;
+      uniform vec3 uDirColor;
+      uniform vec3 uLightDir;
+      uniform float uLit;
+      varying vec4 vColor;
+      void main() {
+        gl_Position = uVP * vec4(aPos, 1.0);
+        if (uLit > 0.5) {
+          float diff = max(dot(normalize(aNorm), uLightDir), 0.0);
+          vec3 litRgb = aCol.rgb * (uAmbient + uDirColor * diff);
+          vColor = vec4(min(litRgb, vec3(1.0)), aCol.a);
+        } else {
+          vColor = aCol;
+        }
+      }
+    `;
+
+    const FS_SRC = `
+      precision mediump float;
+      varying vec4 vColor;
+      void main() {
+        gl_FragColor = vColor;
+      }
+    `;
+
+    function compileShader(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS_SRC));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS_SRC));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const aPosLoc = gl.getAttribLocation(prog, "aPos");
+    const aNormLoc = gl.getAttribLocation(prog, "aNorm");
+    const aColLoc = gl.getAttribLocation(prog, "aCol");
+    const uVPLoc = gl.getUniformLocation(prog, "uVP");
+    const uAmbientLoc = gl.getUniformLocation(prog, "uAmbient");
+    const uDirColorLoc = gl.getUniformLocation(prog, "uDirColor");
+    const uLightDirLoc = gl.getUniformLocation(prog, "uLightDir");
+    const uLitLoc = gl.getUniformLocation(prog, "uLit");
+
+    // Pre-allocated batch buffers (stride = 10 floats: x,y,z, nx,ny,nz, r,g,b,a)
+    const STRIDE = 10;
+    const MAX_OPAQUE_VERTS = 260000;
+    const MAX_TRANS_VERTS = 40000;
+    const MAX_LINE_VERTS = 90000;
+
+    const opaqueData = new Float32Array(MAX_OPAQUE_VERTS * STRIDE);
+    let opaqueCount = 0;
+
+    const transData = new Float32Array(MAX_TRANS_VERTS * STRIDE);
+    let transCount = 0;
+
+    const lineData = new Float32Array(MAX_LINE_VERTS * STRIDE);
+    let lineCount = 0;
+
+    const vbo = gl.createBuffer();
+
+    // Drawing state (Processing-like)
+    let fillEnabled = true;
+    let fillR = 1, fillG = 1, fillB = 1, fillA = 1;
+    let strokeEnabled = false;
+    let strokeR = 0, strokeG = 0, strokeB = 0, strokeA = 1;
+    let curSphereDetail = 7;
+
+    let shapeMode = null;
+    let shapeVerts = [];
+
+    function fill(r, g, b, a) {
+      fillEnabled = true;
+      if (typeof r === "object") {
+        fillR = r.r / 255.0;
+        fillG = r.g / 255.0;
+        fillB = r.b / 255.0;
+        fillA = (g !== undefined ? g : r.a) / 255.0;
+      } else if (g === undefined) {
+        fillR = fillG = fillB = r / 255.0;
+        fillA = 1.0;
+      } else if (b === undefined) {
+        fillR = fillG = fillB = r / 255.0;
+        fillA = g / 255.0;
+      } else {
+        fillR = r / 255.0;
+        fillG = g / 255.0;
+        fillB = b / 255.0;
+        fillA = (a !== undefined ? a : 255.0) / 255.0;
+      }
+    }
+
+    function noFill() {
+      fillEnabled = false;
+    }
+
+    function stroke(r, g, b, a) {
+      strokeEnabled = true;
+      if (typeof r === "object") {
+        strokeR = r.r / 255.0;
+        strokeG = r.g / 255.0;
+        strokeB = r.b / 255.0;
+        strokeA = (g !== undefined ? g : r.a) / 255.0;
+      } else if (g === undefined) {
+        strokeR = strokeG = strokeB = r / 255.0;
+        strokeA = 1.0;
+      } else if (b === undefined) {
+        strokeR = strokeG = strokeB = r / 255.0;
+        strokeA = g / 255.0;
+      } else {
+        strokeR = r / 255.0;
+        strokeG = g / 255.0;
+        strokeB = b / 255.0;
+        strokeA = (a !== undefined ? a : 255.0) / 255.0;
+      }
+    }
+
+    function noStroke() {
+      strokeEnabled = false;
+    }
+
+    function strokeWeight(w) {
+      // WebGL lineWidth is capped to 1 in most browsers; kept for API parity
+    }
+
+    function sphereDetail(d) {
+      curSphereDetail = Math.max(4, Math.min(12, Math.round(d)));
+    }
+
+    function pushTriVert(wx, wy, wz, nx, ny, nz, r, g, b, a) {
+      if (a < 0.995) {
+        if (transCount >= MAX_TRANS_VERTS) return;
+        const idx = transCount * STRIDE;
+        transData[idx] = wx; transData[idx+1] = wy; transData[idx+2] = wz;
+        transData[idx+3] = nx; transData[idx+4] = ny; transData[idx+5] = nz;
+        transData[idx+6] = r;  transData[idx+7] = g;  transData[idx+8] = b; transData[idx+9] = a;
+        transCount++;
+      } else {
+        if (opaqueCount >= MAX_OPAQUE_VERTS) return;
+        const idx = opaqueCount * STRIDE;
+        opaqueData[idx] = wx; opaqueData[idx+1] = wy; opaqueData[idx+2] = wz;
+        opaqueData[idx+3] = nx; opaqueData[idx+4] = ny; opaqueData[idx+5] = nz;
+        opaqueData[idx+6] = r;  opaqueData[idx+7] = g;  opaqueData[idx+8] = b; opaqueData[idx+9] = a;
+        opaqueCount++;
+      }
+    }
+
+    function pushLineVert(wx, wy, wz, r, g, b, a) {
+      if (lineCount >= MAX_LINE_VERTS) return;
+      const idx = lineCount * STRIDE;
+      lineData[idx] = wx; lineData[idx+1] = wy; lineData[idx+2] = wz;
+      lineData[idx+3] = 0;  lineData[idx+4] = -1; lineData[idx+5] = 0;
+      lineData[idx+6] = r;  lineData[idx+7] = g;  lineData[idx+8] = b; lineData[idx+9] = a;
+      lineCount++;
+    }
+
+    function line(x1, y1, z1, x2, y2, z2) {
+      if (!strokeEnabled) return;
+      const m = curMat;
+      const wx1 = m[0]*x1 + m[4]*y1 + m[8]*z1 + m[12];
+      const wy1 = m[1]*x1 + m[5]*y1 + m[9]*z1 + m[13];
+      const wz1 = m[2]*x1 + m[6]*y1 + m[10]*z1 + m[14];
+
+      const wx2 = m[0]*x2 + m[4]*y2 + m[8]*z2 + m[12];
+      const wy2 = m[1]*x2 + m[5]*y2 + m[9]*z2 + m[13];
+      const wz2 = m[2]*x2 + m[6]*y2 + m[10]*z2 + m[14];
+
+      pushLineVert(wx1, wy1, wz1, strokeR, strokeG, strokeB, strokeA);
+      pushLineVert(wx2, wy2, wz2, strokeR, strokeG, strokeB, strokeA);
+    }
+
+    const TRIANGLE_STRIP = 1;
+    const TRIANGLES = 2;
+    const QUADS = 3;
+    const QUAD_STRIP = 4;
+    const POLY_LINE = 5;
+
+    function beginShape(mode = POLY_LINE) {
+      shapeMode = mode;
+      shapeVerts.length = 0;
+    }
+
+    function vertex(x, y, z) {
+      const m = curMat;
+      const wx = m[0]*x + m[4]*y + m[8]*z + m[12];
+      const wy = m[1]*x + m[5]*y + m[9]*z + m[13];
+      const wz = m[2]*x + m[6]*y + m[10]*z + m[14];
+      shapeVerts.push({
+        x: wx, y: wy, z: wz,
+        fr: fillR, fg: fillG, fb: fillB, fa: fillA,
+        sr: strokeR, sg: strokeG, sb: strokeB, sa: strokeA
+      });
+    }
+
+    function emitTriWithAutoNormal(v0, v1, v2) {
+      const ux = v1.x - v0.x, uy = v1.y - v0.y, uz = v1.z - v0.z;
+      const vx = v2.x - v0.x, vy = v2.y - v0.y, vz = v2.z - v0.z;
+      let nx = uy * vz - uz * vy;
+      let ny = uz * vx - ux * vz;
+      let nz = ux * vy - uy * vx;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len; ny /= len; nz /= len;
+      pushTriVert(v0.x, v0.y, v0.z, nx, ny, nz, v0.fr, v0.fg, v0.fb, v0.fa);
+      pushTriVert(v1.x, v1.y, v1.z, nx, ny, nz, v1.fr, v1.fg, v1.fb, v1.fa);
+      pushTriVert(v2.x, v2.y, v2.z, nx, ny, nz, v2.fr, v2.fg, v2.fb, v2.fa);
+    }
+
+    function endShape() {
+      const n = shapeVerts.length;
+      if (shapeMode === POLY_LINE) {
+        if (strokeEnabled && n >= 2) {
+          for (let i = 0; i < n - 1; i++) {
+            const a = shapeVerts[i];
+            const b = shapeVerts[i + 1];
+            pushLineVert(a.x, a.y, a.z, a.sr, a.sg, a.sb, a.sa);
+            pushLineVert(b.x, b.y, b.z, b.sr, b.sg, b.sb, b.sa);
+          }
+        }
+      } else if (shapeMode === TRIANGLE_STRIP && fillEnabled && n >= 3) {
+        for (let i = 0; i < n - 2; i++) {
+          if (i % 2 === 0) {
+            emitTriWithAutoNormal(shapeVerts[i], shapeVerts[i + 1], shapeVerts[i + 2]);
+          } else {
+            emitTriWithAutoNormal(shapeVerts[i + 1], shapeVerts[i], shapeVerts[i + 2]);
+          }
+        }
+      } else if (shapeMode === QUAD_STRIP && fillEnabled && n >= 4) {
+        for (let i = 0; i <= n - 4; i += 2) {
+          const v0 = shapeVerts[i], v1 = shapeVerts[i + 1];
+          const v2 = shapeVerts[i + 2], v3 = shapeVerts[i + 3];
+          emitTriWithAutoNormal(v0, v1, v2);
+          emitTriWithAutoNormal(v1, v3, v2);
+        }
+      } else if (shapeMode === TRIANGLES && fillEnabled && n >= 3) {
+        for (let i = 0; i <= n - 3; i += 3) {
+          emitTriWithAutoNormal(shapeVerts[i], shapeVerts[i + 1], shapeVerts[i + 2]);
+        }
+      } else if (shapeMode === QUADS && fillEnabled && n >= 4) {
+        for (let i = 0; i <= n - 4; i += 4) {
+          const v0 = shapeVerts[i], v1 = shapeVerts[i + 1];
+          const v2 = shapeVerts[i + 2], v3 = shapeVerts[i + 3];
+          emitTriWithAutoNormal(v0, v1, v2);
+          emitTriWithAutoNormal(v0, v2, v3);
+        }
+      }
+      shapeMode = null;
+      shapeVerts.length = 0;
+    }
+
+    // Precomputed Unit Box Geometry (36 vertices: pos + norm)
+    const UNIT_BOX = (function() {
+      const faces = [
+        { n: [ 0,  0,  1], v: [[-0.5,-0.5, 0.5], [ 0.5,-0.5, 0.5], [ 0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]] },
+        { n: [ 0,  0, -1], v: [[ 0.5,-0.5,-0.5], [-0.5,-0.5,-0.5], [-0.5, 0.5,-0.5], [ 0.5, 0.5,-0.5]] },
+        { n: [ 1,  0,  0], v: [[ 0.5,-0.5, 0.5], [ 0.5,-0.5,-0.5], [ 0.5, 0.5,-0.5], [ 0.5, 0.5, 0.5]] },
+        { n: [-1,  0,  0], v: [[-0.5,-0.5,-0.5], [-0.5,-0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5,-0.5]] },
+        { n: [ 0, -1,  0], v: [[-0.5,-0.5,-0.5], [ 0.5,-0.5,-0.5], [ 0.5,-0.5, 0.5], [-0.5,-0.5, 0.5]] },
+        { n: [ 0,  1,  0], v: [[-0.5, 0.5, 0.5], [ 0.5, 0.5, 0.5], [ 0.5, 0.5,-0.5], [-0.5, 0.5,-0.5]] }
+      ];
+      const out = [];
+      for (const f of faces) {
+        const idx = [0, 1, 2, 0, 2, 3];
+        for (const k of idx) {
+          out.push(f.v[k][0], f.v[k][1], f.v[k][2], f.n[0], f.n[1], f.n[2]);
+        }
+      }
+      return new Float32Array(out);
+    })();
+
+    function box(w, h = w, d = w) {
+      if (!fillEnabled) return;
+      const m = curMat;
+      const m0 = m[0]*w, m1 = m[1]*w, m2 = m[2]*w;
+      const m4 = m[4]*h, m5 = m[5]*h, m6 = m[6]*h;
+      const m8 = m[8]*d, m9 = m[9]*d, m10 = m[10]*d;
+      const m12 = m[12], m13 = m[13], m14 = m[14];
+
+      for (let i = 0; i < UNIT_BOX.length; i += 6) {
+        const px = UNIT_BOX[i], py = UNIT_BOX[i+1], pz = UNIT_BOX[i+2];
+        const nx = UNIT_BOX[i+3], ny = UNIT_BOX[i+4], nz = UNIT_BOX[i+5];
+        const wx = m0*px + m4*py + m8*pz + m12;
+        const wy = m1*px + m5*py + m9*pz + m13;
+        const wz = m2*px + m6*py + m10*pz + m14;
+        const wnx = m[0]*nx + m[4]*ny + m[8]*nz;
+        const wny = m[1]*nx + m[5]*ny + m[9]*nz;
+        const wnz = m[2]*nx + m[6]*ny + m[10]*nz;
+        pushTriVert(wx, wy, wz, wnx, wny, wnz, fillR, fillG, fillB, fillA);
+      }
+    }
+
+    // Cached Unit Spheres by detail level
+    const sphereCache = {};
+    function getUnitSphere(detail) {
+      if (sphereCache[detail]) return sphereCache[detail];
+      const latBands = Math.max(4, detail);
+      const lonBands = Math.max(6, detail * 2);
+      const out = [];
+      for (let lat = 0; lat < latBands; lat++) {
+        const theta1 = (lat * PI) / latBands;
+        const theta2 = ((lat + 1) * PI) / latBands;
+        const sin1 = Math.sin(theta1), cos1 = Math.cos(theta1);
+        const sin2 = Math.sin(theta2), cos2 = Math.cos(theta2);
+
+        for (let lon = 0; lon < lonBands; lon++) {
+          const phi1 = (lon * TWO_PI) / lonBands;
+          const phi2 = ((lon + 1) * TWO_PI) / lonBands;
+          const cosP1 = Math.cos(phi1), sinP1 = Math.sin(phi1);
+          const cosP2 = Math.cos(phi2), sinP2 = Math.sin(phi2);
+
+          const p1 = [sin1 * cosP1, cos1, sin1 * sinP1];
+          const p2 = [sin2 * cosP1, cos2, sin2 * sinP1];
+          const p3 = [sin2 * cosP2, cos2, sin2 * sinP2];
+          const p4 = [sin1 * cosP2, cos1, sin1 * sinP2];
+
+          out.push(
+            p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2],
+            p1[0], p1[1], p1[2], p3[0], p3[1], p3[2], p4[0], p4[1], p4[2]
+          );
+        }
+      }
+      sphereCache[detail] = new Float32Array(out);
+      return sphereCache[detail];
+    }
+
+    function sphere(r) {
+      if (!fillEnabled) return;
+      const mesh = getUnitSphere(curSphereDetail);
+      const m = curMat;
+      const m0 = m[0]*r, m1 = m[1]*r, m2 = m[2]*r;
+      const m4 = m[4]*r, m5 = m[5]*r, m6 = m[6]*r;
+      const m8 = m[8]*r, m9 = m[9]*r, m10 = m[10]*r;
+      const m12 = m[12], m13 = m[13], m14 = m[14];
+
+      for (let i = 0; i < mesh.length; i += 3) {
+        const nx = mesh[i], ny = mesh[i+1], nz = mesh[i+2];
+        const wx = m0*nx + m4*ny + m8*nz + m12;
+        const wy = m1*nx + m5*ny + m9*nz + m13;
+        const wz = m2*nx + m6*ny + m10*nz + m14;
+        const wnx = m[0]*nx + m[4]*ny + m[8]*nz;
+        const wny = m[1]*nx + m[5]*ny + m[9]*nz;
+        const wnz = m[2]*nx + m[6]*ny + m[10]*nz;
+        pushTriVert(wx, wy, wz, wnx, wny, wnz, fillR, fillG, fillB, fillA);
+      }
+    }
+
+    function cylinder(r, h) {
+      if (!fillEnabled) return;
+      const sides = 12;
+      beginShape(QUAD_STRIP);
+      for (let i = 0; i <= sides; i++) {
+        const a = TWO_PI * i / sides;
+        const x = Math.cos(a) * r;
+        const z = Math.sin(a) * r;
+        vertex(x, -h / 2, z);
+        vertex(x, h / 2, z);
+      }
+      endShape();
+    }
+
+    function flushWebGL() {
+      gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+      gl.clearColor(158 / 255.0, 188 / 255.0, 212 / 255.0, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+      gl.uniformMatrix4fv(uVPLoc, false, vpMat);
+      gl.uniform3f(uAmbientLoc, 145 / 255.0, 145 / 255.0, 150 / 255.0);
+      gl.uniform3f(uDirColorLoc, 245 / 255.0, 230 / 255.0, 210 / 255.0);
+      // Processing directionalLight(245, 230, 210, -0.5, 0.8, -0.4) -> toward source is (+0.5, -0.8, +0.4)
+      const lx = 0.5, ly = -0.8, lz = 0.4;
+      const lLen = Math.hypot(lx, ly, lz);
+      gl.uniform3f(uLightDirLoc, lx / lLen, ly / lLen, lz / lLen);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      const byteStride = STRIDE * 4;
+      gl.enableVertexAttribArray(aPosLoc);
+      gl.vertexAttribPointer(aPosLoc, 3, gl.FLOAT, false, byteStride, 0);
+      gl.enableVertexAttribArray(aNormLoc);
+      gl.vertexAttribPointer(aNormLoc, 3, gl.FLOAT, false, byteStride, 12);
+      gl.enableVertexAttribArray(aColLoc);
+      gl.vertexAttribPointer(aColLoc, 4, gl.FLOAT, false, byteStride, 24);
+
+      // 1. Opaque Lit Triangles
+      gl.depthMask(true);
+      gl.uniform1f(uLitLoc, 1.0);
+      if (opaqueCount > 0) {
+        gl.bufferData(gl.ARRAY_BUFFER, opaqueData.subarray(0, opaqueCount * STRIDE), gl.DYNAMIC_DRAW);
+        gl.drawArrays(gl.TRIANGLES, 0, opaqueCount);
+      }
+
+      // 2. Unlit 3D Lines (Streamlines, Streaklines, Pathlines, Vectors, CAD Dimensions)
+      gl.uniform1f(uLitLoc, 0.0);
+      if (lineCount > 0) {
+        gl.bufferData(gl.ARRAY_BUFFER, lineData.subarray(0, lineCount * STRIDE), gl.DYNAMIC_DRAW);
+        gl.drawArrays(gl.LINES, 0, lineCount);
+      }
+
+      // 3. Translucent Lit Triangles (Headlight cones, windscreens)
+      gl.depthMask(false);
+      gl.uniform1f(uLitLoc, 1.0);
+      if (transCount > 0) {
+        gl.bufferData(gl.ARRAY_BUFFER, transData.subarray(0, transCount * STRIDE), gl.DYNAMIC_DRAW);
+        gl.drawArrays(gl.TRIANGLES, 0, transCount);
+      }
+      gl.depthMask(true);
+
+      opaqueCount = 0;
+      transCount = 0;
+      lineCount = 0;
+    }
+
+    // ============================================================
+    // GLOBAL SIMULATION VARIABLES
+    // ============================================================
+    let simulationRunning = true;
+    let sceneTime = 0;
+    let frameCount = 0;
+
+    // Master GUI Visibility Toggle State & Button Geometry
+    let guiVisible = true;
+    let guiToggleX = 0;
+    let guiToggleY = 20;
+    let guiToggleW = 104;
+    let guiToggleH = 32;
+
+    // Camera settings (framed to show bridge, both sides, and end arches)
+    let cameraYaw = 0.14;
+    let cameraPitch = 0.44;
+    let cameraDistance = 1720;
+
+    let previousMouseX = 0;
+    let previousMouseY = 0;
+    let dragging = false;
+    let initialPinchDist = null;
+    let initialPinchCamDist = 1720;
+
+    // ============================================================
+    // FLUID MECHANICS & VEHICLE TELEMETRY TOGGLES
+    // ============================================================
+    let showStreamlines = true;
+    let showStreaklines = true;
+    let showPathlines = true;
+    let showFlowlines = true;
+    let showAllVehicleSpeeds = true;
+    let showVehicleVectors = true;
+    let showGapDimensions = true;
+
+    // 0 = STEADY FLOW, 1 = LAMINAR (STREAMLINE) FLOW, 2 = TURBULENT FLOW
+    let flowRegime = 1;
+
+    // HUD Button layout arrays (10 interactive buttons across 3 rows)
+    const btnLabels = [
+      "STREAMLINES",
+      "STREAKLINES",
+      "PATHLINES",
+      "PARTICLE VECTORS",
+      "STEADY FLOW",
+      "LAMINAR FLOW",
+      "TURBULENT FLOW",
+      "ALL SPEEDS",
+      "VEH VECTORS",
+      "GAP DIMS"
+    ];
+    const btnX = new Float32Array(10);
+    const btnY = new Float32Array(10);
+    const btnW = new Float32Array(10);
+    const btnH = new Float32Array(10);
+
+    // Large Smooth Interactive Sliders (0 = Parabolic Arch Distance, 1 = Parabolic Arch Rise)
+    let activeSlider = -1;
+    const sliderX = new Float32Array(2);
+    const sliderY = new Float32Array(2);
+    const sliderW = new Float32Array(2);
+    const sliderH = new Float32Array(2);
+    const sliderNorm = new Float32Array(2);
+
+    const minArchDistance = 85.0;        // 1700 / 20 arches = 85.0 m
+    const maxArchDistance = 283.3333;    // 1700 / 6 arches  = 283.3 m
+    let targetArchDistance = 113.3333;   // 1700 / 15 arches = 113.3 m
+
+    const minArchRise = 65.0;
+    const maxArchRise = 132.0;
+
+    // ============================================================
+    // BRIDGE, APPROACH ROADS & RIVERBANK UNDERPASS DIMENSIONS
+    // ============================================================
+    const bridgeLength = 1700;
+    const bridgeWidth = 380;
+    const roadY = 78;
+    let archCount = 15;
+    let spanLength = bridgeLength / archCount;
+    const archSpringY = 278;
+    let archRise = 118;
+    const archThickness = 18;
+
+    // Shore & Approach Road Geometry
+    const shoreGroundY = 231.5;
+    const shoreRoadSurfaceY = 226.5;
+    const bridgeRampStart = 940.0;
+    const bridgeRampEnd = 1440.0;
+    const approachEnd = 1660.0;
+
+    // Riverbank Underpass Road (passes straight out vertically through last parabola)
+    const bankRoadSurfaceY = 266.0;
+    const bankRoadHalfLength = 1280.0;
+
+    // ============================================================
+    // RIVER & SHORE DIMENSIONS
+    // ============================================================
+    const waterLevel = 310;
+    const riverWidth = 1700;
+    const riverLength = 2600;
+
+    // ============================================================
+    // HYDRODYNAMIC FLOW ARRAYS
+    // ============================================================
+    const streamLineCount = 24;
+
+    const flowParticleCount = 260;
+    const flowPartX = new Float32Array(260);
+    const flowPartZ = new Float32Array(260);
+    const flowPartVel = Array.from({ length: 260 }, () => new PVector());
+    const flowPartMag = new Float32Array(260);
+
+    const minSpeedScale = 1.2;
+    const maxSpeedScale = 6.4;
+
+    const streakEmitterCount = 8;
+    const streakTrailLength = 36;
+    const streakX = Array.from({ length: 8 }, () => new Float32Array(36));
+    const streakZ = Array.from({ length: 8 }, () => new Float32Array(36));
+    const emitterZ = new Float32Array(8);
+
+    const pathParticleCount = 14;
+    const pathHistoryLength = 55;
+    const pathX = Array.from({ length: 14 }, () => new Float32Array(55));
+    const pathZ = Array.from({ length: 14 }, () => new Float32Array(55));
+    const pathCount = new Int32Array(14);
+    const pathSpeedFactor = new Float32Array(14);
+
+    // ============================================================
+    // MAIN BRIDGE VEHICLE ARRAYS & SPEEDOMETER TELEMETRY
+    // ============================================================
+    const vehicleCount = 36;
+    const vehiclePosition = new Float32Array(36);
+    const vehicleBaseSpeed = new Float32Array(36);
+    const vehicleSpeed = new Float32Array(36);
+    const vehicleLane = new Float32Array(36);
+    const vehicleDirection = new Int32Array(36);
+    const vehicleType = new Int32Array(36);
+    const vehicleColors = new Array(36);
+
+    const vehScreenX = new Float32Array(36);
+    const vehScreenY = new Float32Array(36);
+    const vecTipScreenX = new Float32Array(36);
+    const vecTipScreenY = new Float32Array(36);
+    const vehVisible = new Array(36).fill(false);
+
+    // ============================================================
+    // RIVERBANK UNDERPASS ROAD TRAFFIC (THROUGH LAST PARABOLA ON BOTH SIDES)
+    // ============================================================
+    const RACER_ID = 36;
+    const BANK_VEH_ID_OFFSET = 37;
+    const bankVehicleCount = 24;
+
+    const bankVehSide = new Int32Array(24);
+    const bankVehZ = new Float32Array(24);
+    const bankVehLaneSide = new Float32Array(24);
+    const bankVehDir = new Int32Array(24);
+    const bankVehBaseSpeed = new Float32Array(24);
+    const bankVehSpeed = new Float32Array(24);
+    const bankVehType = new Int32Array(24);
+    const bankVehColors = new Array(24);
+
+    const bankVehScreenX = new Float32Array(24);
+    const bankVehScreenY = new Float32Array(24);
+    const bankVecTipScreenX = new Float32Array(24);
+    const bankVecTipScreenY = new Float32Array(24);
+    const bankVehVisible = new Array(24).fill(false);
+
+    // ============================================================
+    // HIGH-SPEED SPORTBIKE RACER & LIVE GAP DIMENSION TELEMETRY
+    // ============================================================
+    const RACER_HALF_WIDTH = 6.0;
+    const UNIT_TO_METERS = 0.1;
+
+    let racerX = -650;
+    let racerZ = 91;
+    let racerTargetZ = 91;
+    let racerVx = 6.3;
+    let racerVz = 0.0;
+    let racerSpeed = 6.3;
+    let racerBaseSpeed = 6.5;
+    let racerLeanAngle = 0.0;
+    let racerYawAngle = 0.0;
+
+    let racerGapActive = false;
+    let racerLeftVehIdx = -1;
+    let racerRightVehIdx = -1;
+    let racerGapLeftEdgeZ = 78.0;
+    let racerGapRightEdgeZ = 104.0;
+    let racerGapDimX = -500.0;
+    let racerCalculatedGapUnits = 26.0;
+    let racerCalculatedMidZ = 91.0;
+    let racerLeftClearUnits = 7.0;
+    let racerRightClearUnits = 7.0;
+    let racerGapPassable = true;
+
+    let gapDimScreenX = 0;
+    let gapDimScreenY = 0;
+    let gapDimVisible = false;
+
+    let subGapScreenX = 0;
+    let subGapScreenY = 0;
+    let subGapVisible = false;
+
+    const MAX_TRAFFIC_DIMS = 48;
+    let trafficDimCount = 0;
+    const trafficDimScreenX = new Float32Array(48);
+    const trafficDimScreenY = new Float32Array(48);
+    const trafficDimMeters = new Float32Array(48);
+    const trafficDimIsLateral = new Array(48).fill(false);
+
+    let racerScreenX = 0;
+    let racerScreenY = 0;
+    let racerVecTipScreenX = 0;
+    let racerVecTipScreenY = 0;
+    let racerVisible = false;
+
+    const racerTrailLength = 26;
+    const racerTrailX = new Float32Array(26);
+    const racerTrailZ = new Float32Array(26);
+    let racerTrailCount = 0;
+
+    let selectedVehicle = -1;
+    let displayedDialKmh = 0;
+    const speedToKmhScale = 20.0;
+
+    let dialCardX = 0, dialCardY = 0, dialCardW = 0, dialCardH = 0;
+    let dialCloseX = 0, dialCloseY = 0, dialCloseR = 18;
+
+    // ============================================================
+    // BUILDING COLORS
+    // ============================================================
+    const buildingColors = [
+      color(220, 205, 175),
+      color(195, 185, 160),
+      color(230, 215, 190),
+      color(185, 175, 155),
+      color(205, 195, 180),
+      color(220, 200, 170),
+      color(180, 185, 175)
+    ];
+
+    // ============================================================
+    // SETUP & RESIZE
+    // ============================================================
+    function resizeCanvas() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      glCanvas.width = Math.floor(width * dpr);
+      glCanvas.height = Math.floor(height * dpr);
+      hudCanvas.width = Math.floor(width * dpr);
+      hudCanvas.height = Math.floor(height * dpr);
+
+      setupControls();
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+
+    function setup() {
+      resizeCanvas();
+      updateBridgeArchSpacing(targetArchDistance);
+      sliderNorm[0] = constrain((spanLength - minArchDistance) / (maxArchDistance - minArchDistance), 0.0, 1.0);
+      sliderNorm[1] = constrain((archRise - minArchRise) / (maxArchRise - minArchRise), 0.0, 1.0);
+      setupControls();
+      initializeVehicles();
+      initializeBankVehicles();
+      initializeBikeRacer();
+      initializeRiverFlow();
+      requestAnimationFrame(draw);
+    }
+
+    // ============================================================
+    // BRIDGE & UNDER-ARCH ROAD GEOMETRY HELPERS
+    // ============================================================
+    function updateBridgeArchSpacing(requestedDistance) {
+      targetArchDistance = constrain(requestedDistance, minArchDistance, maxArchDistance);
+      archCount = constrain(Math.round(bridgeLength / targetArchDistance), 6, 20);
+      spanLength = bridgeLength / archCount;
+    }
+
+    function getPierWidth() {
+      return Math.min(42.0, spanLength * 0.32);
+    }
+
+    function getClearArchOpening() {
+      return spanLength - getPierWidth();
+    }
+
+    function getBankRoadCenterX(side) {
+      if (side < 0) {
+        return -bridgeLength * 0.5 + spanLength * 0.5;
+      } else {
+        return bridgeLength * 0.5 - spanLength * 0.5;
+      }
+    }
+
+    function getBankRoadWidth() {
+      const clearOpening = getClearArchOpening();
+      return Math.min(132.0, clearOpening * 0.86);
+    }
+
+    function getBankVehicleScale() {
+      const roadW = getBankRoadWidth();
+      return constrain((roadW * 0.44) / 48.0, 0.42, 0.88);
+    }
+
+    function getActiveWaterHalfWidth() {
+      return Math.max(260.0, riverWidth * 0.5 - spanLength - 14.0);
+    }
+
+    function getBridgeRoadSurfaceY(localX) {
+      const ax = Math.abs(localX);
+      const deckTopY = roadY - 5.0;
+      if (ax <= bridgeRampStart) {
+        return deckTopY;
+      } else if (ax <= bridgeRampEnd) {
+        const t = (ax - bridgeRampStart) / (bridgeRampEnd - bridgeRampStart);
+        const smoothT = t * t * (3.0 - 2.0 * t);
+        return lerp(deckTopY, shoreRoadSurfaceY, smoothT);
+      } else {
+        return shoreRoadSurfaceY;
+      }
+    }
+
+    function getBridgeRoadPitch(localX, dir) {
+      const eps = 6.0;
+      const y1 = getBridgeRoadSurfaceY(localX - eps);
+      const y2 = getBridgeRoadSurfaceY(localX + eps);
+      const dy = (y2 - y1) * dir;
+      return Math.atan2(-dy, 2.0 * eps);
+    }
+
+    // ============================================================
+    // SETUP RESPONSIVE HUD BUTTONS & LARGE FULL-WIDTH SLIDERS
+    // ============================================================
+    function setupControls() {
+      const margin = 16;
+      const gap = 8;
+      const usableW = width - margin * 2;
+      const bh = 40;
+
+      // Top-Right Master GUI Visibility Toggle Button
+      guiToggleW = 104;
+      guiToggleH = 32;
+      guiToggleX = width - margin - 10 - guiToggleW;
+      guiToggleY = 20;
+
+      // Row 1: Fluid Visualization Line Toggles (4 buttons)
+      const bw = (usableW - gap * 3) / 4.0;
+      const row1Y = 132;
+      for (let i = 0; i < 4; i++) {
+        btnX[i] = margin + i * (bw + gap);
+        btnY[i] = row1Y;
+        btnW[i] = bw;
+        btnH[i] = bh;
+      }
+
+      // Row 2: Flow Regime Selectors (3 buttons)
+      const row2Y = row1Y + bh + 8;
+      const rw = (usableW - gap * 2) / 3.0;
+      for (let i = 0; i < 3; i++) {
+        btnX[4 + i] = margin + i * (rw + gap);
+        btnY[4 + i] = row2Y;
+        btnW[4 + i] = rw;
+        btnH[4 + i] = bh;
+      }
+
+      // Row 3: Vehicle Speed, Vector & Gap Dimension Toggles (3 buttons)
+      const row3Y = row2Y + bh + 8;
+      const vw = (usableW - gap * 2) / 3.0;
+      for (let i = 0; i < 3; i++) {
+        btnX[7 + i] = margin + i * (vw + gap);
+        btnY[7 + i] = row3Y;
+        btnW[7 + i] = vw;
+        btnH[7 + i] = bh;
+      }
+
+      // Rows 4 & 5: Large Full-Width Sliders stacked cleanly for smooth finger control
+      const sh = 70;
+      const sliderStartY = row3Y + bh + 10;
+      for (let s = 0; s < 2; s++) {
+        sliderX[s] = margin;
+        sliderY[s] = sliderStartY + s * (sh + 8);
+        sliderW[s] = usableW;
+        sliderH[s] = sh;
+      }
+
+      // Bottom Speedometer Card Geometry
+      dialCardW = Math.min(width - 32, 540);
+      dialCardH = 192;
+      dialCardX = (width - dialCardW) * 0.5;
+      dialCardY = height - dialCardH - 18;
+      dialCloseR = 18;
+      dialCloseX = dialCardX + dialCardW - 26;
+      dialCloseY = dialCardY + 24;
+    }
+
+    // ============================================================
+    // INITIALIZE VEHICLES (MAIN BRIDGE + RIVERBANK UNDERPASS ROADS)
+    // ============================================================
+    function initializeVehicles() {
+      const lanes = [-128, -54, 54, 128];
+      const fullTrack = approachEnd * 2.0;
+
+      for (let i = 0; i < vehicleCount; i++) {
+        const laneIndex = i % 4;
+        vehicleLane[i] = lanes[laneIndex];
+        vehicleDirection[i] = (vehicleLane[i] > 0) ? 1 : -1;
+
+        const slotInLane = Math.floor(i / 4);
+        const vehiclesPerLane = Math.floor(vehicleCount / 4);
+        const spacing = fullTrack / vehiclesPerLane;
+        vehiclePosition[i] = -approachEnd + slotInLane * spacing + random(-24, 24);
+        vehicleBaseSpeed[i] = random(2.1, 3.5);
+        vehicleSpeed[i] = vehicleBaseSpeed[i];
+        vehicleType[i] = Math.floor(random(5));
+
+        const c = Math.floor(random(6));
+        if (c === 0) vehicleColors[i] = color(240, 235, 220);
+        if (c === 1) vehicleColors[i] = color(195, 35, 25);
+        if (c === 2) vehicleColors[i] = color(35, 65, 110);
+        if (c === 3) vehicleColors[i] = color(220, 175, 30);
+        if (c === 4) vehicleColors[i] = color(55, 55, 55);
+        if (c === 5) vehicleColors[i] = color(170, 175, 180);
+      }
+    }
+
+    function initializeBankVehicles() {
+      const perSide = Math.floor(bankVehicleCount / 2);
+      const perLane = Math.floor(perSide / 2);
+      const fullBankTrack = bankRoadHalfLength * 2.0;
+      const spacing = fullBankTrack / perLane;
+      const allowedTypes = [0, 1, 3, 4, 0, 1];
+
+      for (let i = 0; i < bankVehicleCount; i++) {
+        const side = (i < perSide) ? -1 : 1;
+        const localIdx = i % perSide;
+        const laneDir = (localIdx % 2 === 0) ? 1 : -1;
+        const slot = Math.floor(localIdx / 2);
+
+        bankVehSide[i] = side;
+        bankVehDir[i] = laneDir;
+        bankVehLaneSide[i] = (laneDir === 1) ? 1.0 : -1.0;
+        bankVehZ[i] = -bankRoadHalfLength + slot * spacing + random(-35, 35);
+        bankVehBaseSpeed[i] = random(2.0, 3.4);
+        bankVehSpeed[i] = bankVehBaseSpeed[i];
+        bankVehType[i] = allowedTypes[i % allowedTypes.length];
+
+        const c = Math.floor(random(6));
+        if (c === 0) bankVehColors[i] = color(245, 240, 225);
+        if (c === 1) bankVehColors[i] = color(210, 45, 35);
+        if (c === 2) bankVehColors[i] = color(35, 85, 145);
+        if (c === 3) bankVehColors[i] = color(235, 185, 35);
+        if (c === 4) bankVehColors[i] = color(65, 70, 75);
+        if (c === 5) bankVehColors[i] = color(40, 155, 115);
+      }
+    }
+
+    function initializeBikeRacer() {
+      racerX = -520;
+      racerZ = 91;
+      racerTargetZ = 91;
+      racerBaseSpeed = 6.4;
+      racerVx = racerBaseSpeed;
+      racerVz = 0;
+      racerSpeed = racerBaseSpeed;
+      racerLeanAngle = 0;
+      racerYawAngle = 0;
+      racerTrailCount = 0;
+    }
+
+    // ============================================================
+    // INITIALIZE RIVER FLOW (PARTICLE VECTORS, STREAKLINES, PATHLINES)
+    // ============================================================
+    function initializeRiverFlow() {
+      const waterZLimit = getActiveWaterHalfWidth() - 18.0;
+
+      for (let i = 0; i < flowParticleCount; i++) {
+        flowPartX[i] = random(-riverLength / 2, riverLength / 2);
+        flowPartZ[i] = random(-waterZLimit, waterZLimit);
+        const initialVel = getRiverVelocity(flowPartX[i], flowPartZ[i], sceneTime);
+        flowPartVel[i].set(initialVel.x, initialVel.y);
+        flowPartMag[i] = initialVel.mag();
+      }
+
+      for (let e = 0; e < streakEmitterCount; e++) {
+        const zBase = map(e, 0, streakEmitterCount - 1, -waterZLimit + 45, waterZLimit - 45);
+        emitterZ[e] = zBase;
+        for (let k = 0; k < streakTrailLength; k++) {
+          streakX[e][k] = -riverLength / 2 + 70;
+          streakZ[e][k] = zBase;
+        }
+      }
+
+      for (let p = 0; p < pathParticleCount; p++) {
+        resetPathParticle(p, true);
+      }
+
+      for (let step = 0; step < 360; step++) {
+        updateStreaklines(sceneTime + step * 0.025);
+        updatePathlines(sceneTime + step * 0.025);
+      }
+    }
+
+    function resetPathParticle(p, staggerX) {
+      const waterZLimit = getActiveWaterHalfWidth() - 35.0;
+      const startX = staggerX
+        ? map(p, 0, pathParticleCount - 1, -riverLength / 2 + 80, 100)
+        : -riverLength / 2 + 60;
+      const startZ = map(p, 0, pathParticleCount - 1, -waterZLimit, waterZLimit);
+
+      pathX[p][0] = startX;
+      pathZ[p][0] = startZ;
+      pathCount[p] = 1;
+      pathSpeedFactor[p] = 1.0 + (p % 3) * 0.08;
+    }
+
+    // ============================================================
+    // VELOCITY MAGNITUDE COLOR MAPPER
+    // ============================================================
+    function getVelocityColor(speed, alpha) {
+      const norm = constrain((speed - minSpeedScale) / (maxSpeedScale - minSpeedScale), 0.0, 1.0);
+
+      const cLowBlue = color(20, 95, 255);
+      const cMidCyan = color(25, 215, 210);
+      const cYellow  = color(255, 235, 30);
+      const cOrange  = color(255, 130, 10);
+      const cHighRed = color(255, 25, 25);
+
+      let result;
+      if (norm < 0.25) {
+        result = lerpColor(cLowBlue, cMidCyan, norm / 0.25);
+      } else if (norm < 0.55) {
+        result = lerpColor(cMidCyan, cYellow, (norm - 0.25) / 0.30);
+      } else if (norm < 0.80) {
+        result = lerpColor(cYellow, cOrange, (norm - 0.55) / 0.25);
+      } else {
+        result = lerpColor(cOrange, cHighRed, (norm - 0.80) / 0.20);
+      }
+
+      return color(result.r, result.g, result.b, alpha);
+    }
+
+    function getVehicleSpeedColor(spd, alpha) {
+      const norm = constrain((spd - 0.2) / 6.5, 0.0, 1.0);
+      const cSlow   = color(60, 175, 255);
+      const cMed    = color(75, 235, 135);
+      const cCruise = color(255, 215, 45);
+      const cFast   = color(255, 75, 55);
+
+      let result;
+      if (norm < 0.30) {
+        result = lerpColor(cSlow, cMed, norm / 0.30);
+      } else if (norm < 0.58) {
+        result = lerpColor(cMed, cCruise, (norm - 0.30) / 0.28);
+      } else {
+        result = lerpColor(cCruise, cFast, (norm - 0.58) / 0.42);
+      }
+      return color(result.r, result.g, result.b, alpha);
+    }
+
+    function getVehicleTypeName(type) {
+      if (type === 0) return "SEDAN CAR";
+      if (type === 1) return "AUTO RICKSHAW";
+      if (type === 2) return "CITY BUS";
+      if (type === 3) return "CARGO LORRY";
+      if (type === 4) return "COMMUTER BIKE";
+      return "SUPERBIKE RACER";
+    }
+
+    // ============================================================
+    // MAIN DRAW LOOP
+    // ============================================================
+    function draw() {
+      frameCount++;
+
+      if (simulationRunning) {
+        sceneTime += 0.025;
+        updateRiverFlow();
+      }
+
+      if (activeSlider !== 0) {
+        const exactNorm = constrain((spanLength - minArchDistance) / (maxArchDistance - minArchDistance), 0.0, 1.0);
+        sliderNorm[0] = lerp(sliderNorm[0], exactNorm, 0.22);
+      }
+
+      if (selectedVehicle >= 0 && selectedVehicle < vehicleCount) {
+        const targetKmh = vehicleSpeed[selectedVehicle] * speedToKmhScale;
+        displayedDialKmh = lerp(displayedDialKmh, targetKmh, 0.22);
+      } else if (selectedVehicle === RACER_ID) {
+        const targetKmh = racerSpeed * speedToKmhScale;
+        displayedDialKmh = lerp(displayedDialKmh, targetKmh, 0.25);
+      } else if (selectedVehicle >= BANK_VEH_ID_OFFSET && selectedVehicle < BANK_VEH_ID_OFFSET + bankVehicleCount) {
+        const bIdx = selectedVehicle - BANK_VEH_ID_OFFSET;
+        const targetKmh = bankVehSpeed[bIdx] * speedToKmhScale;
+        displayedDialKmh = lerp(displayedDialKmh, targetKmh, 0.22);
+      }
+
+      matIdentity(curMat);
+      matStack.length = 0;
+
+      setCamera();
+      drawLongShoreBanks();
+      drawShoreBuildings();
+      drawRiver();
+      drawRiverHydrodynamics();
+
+      pushMatrix();
+      rotateY(HALF_PI);
+      drawSideBankRoadsAndApproaches();
+      drawBridgeSupports();
+      drawSeparatedParabolicArches();
+      drawBridgeArchDimensionCallout();
+      drawBridgeDeck();
+      drawBridgeRailings();
+      drawStreetLights();
+      drawVehicles();
+      drawBankRoadVehicles();
+      drawBikeRacer();
+      drawVehicleDimensionLines();
+      popMatrix();
+
+      drawWaterFoam();
+
+      flushWebGL();
+      drawInformation();
+
+      requestAnimationFrame(draw);
+    }
+
+    // ============================================================
+    // CAMERA
+    // ============================================================
+    function setCamera() {
+      const targetX = 0;
+      const targetY = 175;
+      const targetZ = 0;
+
+      const cx = Math.cos(cameraYaw) * Math.cos(cameraPitch) * cameraDistance;
+      const cy = targetY - Math.sin(cameraPitch) * cameraDistance;
+      const cz = Math.sin(cameraYaw) * Math.cos(cameraPitch) * cameraDistance;
+
+      setLookAt(viewMat, targetX + cx, cy, targetZ + cz, targetX, targetY, targetZ, 0, 1, 0);
+      setPerspectiveP3D(projMat, PI / 2.8, width / height, 10, 8500);
+      matMultiply(vpMat, projMat, viewMat);
+    }
+
+    function randomStable(n) {
+      const v = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+      return v - Math.floor(v);
+    }
+
+    // ============================================================
+    // SHORES & BUILDINGS
+    // ============================================================
+    function drawLongShoreBanks() {
+      for (let side = -1; side <= 1; side += 2) {
+        pushMatrix();
+        translate(0, 275, side * (riverWidth / 2 + 450));
+        noStroke();
+        fill(135, 110, 80);
+        box(riverLength + 300, 65, 900);
+
+        pushMatrix();
+        translate(0, -36, 0);
+        fill(95, 115, 65);
+        box(riverLength + 260, 15, 880);
+        popMatrix();
+        popMatrix();
+      }
+    }
+
+    function drawShoreBuildings() {
+      for (let side = -1; side <= 1; side += 2) {
+        for (let i = 0; i < 35; i++) {
+          const x = -riverLength / 2 + i * 140;
+          if (Math.abs(x) < 250) continue;
+
+          const z = side * (960 + randomStable(i * 11 + side * 5) * 480);
+          const h = 70 + randomStable(i * 19) * 140;
+          const w = 80 + randomStable(i * 23) * 50;
+
+          pushMatrix();
+          translate(x, 230 - h / 2, z);
+          noStroke();
+          fill(buildingColors[i % buildingColors.length]);
+          box(w, h, 95);
+          drawShoreWindows(w, h, 95);
+          popMatrix();
+        }
+      }
+    }
+
+    function drawShoreWindows(w, h, d) {
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 3; col++) {
+          pushMatrix();
+          const wx = -w * 0.3 + col * w * 0.3;
+          const wy = -h * 0.3 + row * h * 0.2;
+          translate(wx, wy, d / 2 + 1);
+          noStroke();
+          fill(70, 110, 130);
+          box(12, 16, 2);
+          popMatrix();
+        }
+      }
+    }
+
+    // ============================================================
+    // ROADS AT BOTH SIDES OF BRIDGE & GRADED APPROACH EMBANKMENTS
+    // ============================================================
+    function drawSideBankRoadsAndApproaches() {
+      const bankRoadW = getBankRoadWidth();
+      const bankRoadLen = bankRoadHalfLength * 2.0;
+
+      // 1. RIVERBANK ROADS AT BOTH SIDES (THROUGH LAST PARABOLIC ARCH)
+      for (let side = -1; side <= 1; side += 2) {
+        const roadCenterX = getBankRoadCenterX(side);
+        const outerPierX = side * (bridgeLength * 0.5);
+        const innerPierX = side * (bridgeLength * 0.5 - spanLength);
+        const quayMinX = Math.min(outerPierX, innerPierX);
+        const quayMaxX = Math.max(outerPierX, innerPierX);
+        const quaySpanX = Math.max(10.0, quayMaxX - quayMinX);
+        const quayCenterX = (quayMinX + quayMaxX) * 0.5;
+
+        // A) Stone Riverbank Quay & Retaining Embankment between the last two pillars
+        pushMatrix();
+        translate(quayCenterX, 303.0, 0);
+        noStroke();
+        fill(132, 118, 98);
+        box(quaySpanX + 6, 74, bankRoadLen);
+
+        // River-side dressed stone retaining parapet wall along inner pier line
+        pushMatrix();
+        translate(-side * (quaySpanX * 0.5 - 3), -40, 0);
+        fill(175, 165, 145);
+        box(8, 14, bankRoadLen);
+        popMatrix();
+
+        // Shore-side stepped retaining terrace connecting shore bank (y=231.5) to bank road (y=266)
+        pushMatrix();
+        translate(side * (quaySpanX * 0.5 + 8), -53, 0);
+        fill(145, 128, 104);
+        box(20, 42, bankRoadLen);
+        popMatrix();
+        popMatrix();
+
+        // B) Asphalt Riverbank Underpass Road Deck
+        pushMatrix();
+        translate(roadCenterX, bankRoadSurfaceY + 2.5, 0);
+        noStroke();
+        fill(48, 50, 52);
+        box(bankRoadW, 5, bankRoadLen);
+
+        fill(205, 200, 188);
+        pushMatrix();
+        translate(-bankRoadW * 0.5 + 2.2, -3.5, 0);
+        box(4.4, 4, bankRoadLen);
+        popMatrix();
+
+        pushMatrix();
+        translate(bankRoadW * 0.5 - 2.2, -3.5, 0);
+        box(4.4, 4, bankRoadLen);
+        popMatrix();
+        popMatrix();
+
+        // C) Double Yellow Centerline & Emerald Guide Stripes
+        const markY = bankRoadSurfaceY - 0.4;
+        stroke(240, 195, 55);
+        strokeWeight(2.4);
+        line(roadCenterX - 1.4, markY, -bankRoadHalfLength + 20, roadCenterX - 1.4, markY, bankRoadHalfLength - 20);
+        line(roadCenterX + 1.4, markY, -bankRoadHalfLength + 20, roadCenterX + 1.4, markY, bankRoadHalfLength - 20);
+
+        stroke(65, 235, 165, 150);
+        strokeWeight(1.8);
+        const edgeStripe = bankRoadW * 0.43;
+        line(roadCenterX - edgeStripe, markY, -bankRoadHalfLength + 20, roadCenterX - edgeStripe, markY, bankRoadHalfLength - 20);
+        line(roadCenterX + edgeStripe, markY, -bankRoadHalfLength + 20, roadCenterX + edgeStripe, markY, bankRoadHalfLength - 20);
+
+        // D) Bank Road Streetlights along outer edges
+        for (let k = -11; k <= 11; k++) {
+          const lz = k * 110.0;
+          if (Math.abs(lz) < bridgeWidth * 0.5 + 36.0) continue;
+
+          const poleX = roadCenterX + side * (bankRoadW * 0.5 + 6.0);
+          pushMatrix();
+          translate(poleX, bankRoadSurfaceY, lz);
+          noStroke();
+          fill(70, 72, 70);
+          pushMatrix();
+          translate(0, -48, 0);
+          box(4, 96, 4);
+          popMatrix();
+
+          pushMatrix();
+          translate(-side * 12, -96, 0);
+          rotateZ(-side * 0.35);
+          box(26, 3, 3);
+          popMatrix();
+
+          fill(255, 235, 175);
+          pushMatrix();
+          translate(-side * 23, -101, 0);
+          sphereDetail(6);
+          sphere(5.5);
+          popMatrix();
+          popMatrix();
+        }
+      }
+
+      // 2. MAIN BRIDGE APPROACH ROADS & GRADED EMBANKMENTS (BOTH ENDS)
+      const rampSegs = 28;
+      const startX = bridgeRampStart;
+      const endX = approachEnd;
+      const halfW = bridgeWidth * 0.5;
+      const asphaltHalfW = (bridgeWidth - 35.0) * 0.5;
+
+      for (let side = -1; side <= 1; side += 2) {
+        noStroke();
+
+        fill(152, 112, 80);
+        beginShape(QUAD_STRIP);
+        for (let s = 0; s <= rampSegs; s++) {
+          const ax = lerp(startX, endX, s / rampSegs);
+          const x = side * ax;
+          const topY = getBridgeRoadSurfaceY(x) + 4.0;
+          const baseY = shoreGroundY + 12.0;
+          vertex(x, topY, -halfW);
+          vertex(x, baseY, -halfW);
+        }
+        endShape();
+
+        beginShape(QUAD_STRIP);
+        for (let s = 0; s <= rampSegs; s++) {
+          const ax = lerp(startX, endX, s / rampSegs);
+          const x = side * ax;
+          const topY = getBridgeRoadSurfaceY(x) + 4.0;
+          const baseY = shoreGroundY + 12.0;
+          vertex(x, topY, halfW);
+          vertex(x, baseY, halfW);
+        }
+        endShape();
+
+        fill(140, 102, 72);
+        beginShape(QUADS);
+        const capX = side * endX;
+        const capTopY = getBridgeRoadSurfaceY(capX) + 4.0;
+        vertex(capX, capTopY, -halfW);
+        vertex(capX, capTopY, halfW);
+        vertex(capX, shoreGroundY + 12.0, halfW);
+        vertex(capX, shoreGroundY + 12.0, -halfW);
+        endShape();
+
+        fill(55, 55, 53);
+        beginShape(QUAD_STRIP);
+        for (let s = 0; s <= rampSegs; s++) {
+          const ax = lerp(startX, endX, s / rampSegs);
+          const x = side * ax;
+          const surfY = getBridgeRoadSurfaceY(x);
+          vertex(x, surfY, -asphaltHalfW);
+          vertex(x, surfY, asphaltHalfW);
+        }
+        endShape();
+
+        for (let railSide = -1; railSide <= 1; railSide += 2) {
+          const rz = railSide * (bridgeWidth * 0.5 - 10.0);
+          fill(208, 203, 188);
+          beginShape(QUAD_STRIP);
+          for (let s = 0; s <= rampSegs; s++) {
+            const ax = lerp(startX, endX, s / rampSegs);
+            const x = side * ax;
+            const surfY = getBridgeRoadSurfaceY(x);
+            vertex(x, surfY - 26, rz);
+            vertex(x, surfY + 6, rz);
+          }
+          endShape();
+        }
+
+        for (let s = 0; s < rampSegs; s++) {
+          const ax1 = lerp(startX, endX, s / rampSegs);
+          const ax2 = lerp(startX, endX, (s + 1) / rampSegs);
+          const x1 = side * ax1;
+          const x2 = side * ax2;
+          const y1 = getBridgeRoadSurfaceY(x1) - 0.6;
+          const y2 = getBridgeRoadSurfaceY(x2) - 0.6;
+
+          stroke(240, 195, 55);
+          strokeWeight(3);
+          line(x1, y1, -3, x2, y2, -3);
+          line(x1, y1,  3, x2, y2,  3);
+
+          if (s % 2 === 0) {
+            stroke(240, 240, 235);
+            strokeWeight(2.5);
+            line(x1, y1, -90, x2, y2, -90);
+            line(x1, y1,  90, x2, y2,  90);
+          }
+        }
+
+        for (let k = 0; k < 5; k++) {
+          const ax = 1060 + k * 140;
+          const lx = side * ax;
+          const ly = getBridgeRoadSurfaceY(lx);
+
+          for (let zSide = -1; zSide <= 1; zSide += 2) {
+            pushMatrix();
+            translate(lx, ly, zSide * 155);
+            noStroke();
+            fill(65, 65, 60);
+            pushMatrix();
+            translate(0, -67.5, 0);
+            box(5, 135, 5);
+            popMatrix();
+
+            pushMatrix();
+            translate(zSide * -17.5, -139, 0);
+            rotateZ(zSide * 0.38);
+            box(38, 4, 4);
+            popMatrix();
+
+            fill(255, 235, 170);
+            pushMatrix();
+            translate(zSide * -34, -146, 0);
+            sphereDetail(7);
+            sphere(8);
+            popMatrix();
+            popMatrix();
+          }
+        }
+      }
+    }
+
+    // ============================================================
+    // ANIMATED VAIGAI RIVER
+    // ============================================================
+    function drawRiver() {
+      noStroke();
+      const nx = 70;
+      const nz = 55;
+      const dx = riverLength / nx;
+      const activeW = getActiveWaterHalfWidth() * 2.0;
+      const dz = activeW / nz;
+
+      for (let iz = 0; iz < nz; iz++) {
+        beginShape(TRIANGLE_STRIP);
+        for (let ix = 0; ix <= nx; ix++) {
+          const x = -riverLength / 2 + ix * dx;
+          const z1 = -activeW / 2 + iz * dz;
+          const z2 = z1 + dz;
+
+          const w1 = waterWave(x, z1);
+          const w2 = waterWave(x, z2);
+
+          fill(80 + w1, 105 + w1 * 0.7, 112 + w1 * 0.5);
+          vertex(x, waterLevel + w1, z1);
+
+          fill(80 + w2, 105 + w2 * 0.7, 112 + w2 * 0.5);
+          vertex(x, waterLevel + w2, z2);
+        }
+        endShape();
+      }
+    }
+
+    function waterWave(x, z) {
+      const turbBoost = (flowRegime === 2) ? 1.8 : ((flowRegime === 1) ? 1.0 : 0.4);
+      const a = Math.sin(x * 0.035 - sceneTime * 3.2);
+      const b = Math.cos(z * 0.045 - sceneTime * 1.5);
+      const c = Math.sin((x + z) * 0.018 - sceneTime * 2.0);
+      return (a * 2.5 + b * 2.0 + c * 1.5) * turbBoost;
+    }
+
+    // ============================================================
+    // HYDRODYNAMIC VELOCITY FIELD
+    // ============================================================
+    function getRiverVelocity(x, z, t) {
+      const activeHalfZ = getActiveWaterHalfWidth();
+      const normZ = constrain(z / activeHalfZ, -1.0, 1.0);
+      const profile = 1.0 - 0.62 * normZ * normZ;
+      let vx = 4.4 * profile;
+      let vz = 0.0;
+
+      if (flowRegime === 0) {
+        vz = 0.25 * Math.sin(x * 0.007) * Math.cos(z * 0.009);
+      } else if (flowRegime === 1) {
+        vz = 0.52 * Math.sin(x * 0.008 - t * 2.2) * Math.cos(z * 0.009);
+      } else {
+        const eddy1 = Math.sin(x * 0.016 - t * 4.8) * Math.cos(z * 0.018 + t * 3.1);
+        const eddy2 = Math.cos(x * 0.031 + t * 5.6) * Math.sin(z * 0.027 - t * 4.2);
+        const eddy3 = Math.sin((x - z) * 0.024 - t * 6.4);
+        vx += 1.75 * eddy1;
+        vz = 2.75 * eddy1 + 1.95 * eddy2 + 1.35 * eddy3;
+      }
+
+      // Venturi constriction acceleration through the central parabolic arch openings
+      const blockageRatio = constrain(getPierWidth() / spanLength, 0.12, 0.45);
+      const bridgeBand = Math.exp(-(x * x) / (240.0 * 240.0));
+      vx += bridgeBand * blockageRatio * 3.8 * profile;
+
+      const pierW = getPierWidth();
+      const radiusSq = Math.max(900.0, (pierW * 0.72) * (pierW * 0.72));
+      const ribZ = [-115.0, 0.0, 115.0];
+
+      // Exact hydrodynamic interaction with central river piers
+      for (let i = 1; i < archCount; i++) {
+        const localPierX = -bridgeLength / 2 + i * spanLength;
+        const pierWorldZ = -localPierX;
+
+        for (let r = 0; r < ribZ.length; r++) {
+          const pierWorldX = ribZ[r];
+          const dx = x - pierWorldX;
+          const dz = z - pierWorldZ;
+          const distSq = dx * dx + dz * dz;
+
+          if (distSq < radiusSq * 4.5 && distSq > 1.0) {
+            const strength = radiusSq / distSq;
+            vx -= 1.65 * strength * (dx * dx - dz * dz) / distSq;
+            vz += 2.85 * strength * (dx * dz) / distSq;
+
+            if (dx > 0 && dx < 280 && Math.abs(dz) < pierW * 0.9) {
+              const wakeDecay = Math.exp(-dx * 0.011);
+              vx -= 2.15 * wakeDecay * Math.cos(dz * 0.04);
+              if (flowRegime === 0) {
+                vz += Math.sin(dx * 0.05 + i) * 0.32 * wakeDecay;
+              } else if (flowRegime === 1) {
+                vz += Math.sin(dx * 0.08 - t * 5.5 + i) * 1.15 * wakeDecay;
+              } else {
+                const wakeTurb = Math.sin(dx * 0.11 - t * 9.5 + i * 1.7) + 0.7 * Math.cos(dz * 0.14 + t * 8.0);
+                vz += wakeTurb * 2.95 * wakeDecay;
+              }
+            }
+          }
+        }
+      }
+
+      vx = Math.max(0.35, vx);
+      return new PVector(vx, vz);
+    }
+
+    // ============================================================
+    // UPDATE FLOW VECTORS, STREAKLINES & PATHLINES
+    // ============================================================
+    function updateRiverFlow() {
+      const waterZLimit = getActiveWaterHalfWidth() - 18.0;
+
+      for (let i = 0; i < flowParticleCount; i++) {
+        const vel = getRiverVelocity(flowPartX[i], flowPartZ[i], sceneTime);
+        flowPartVel[i].set(vel.x, vel.y);
+        flowPartMag[i] = vel.mag();
+
+        flowPartX[i] += vel.x * 1.05;
+        flowPartZ[i] += vel.y * 1.05;
+        flowPartZ[i] = constrain(flowPartZ[i], -waterZLimit, waterZLimit);
+
+        if (flowPartX[i] > riverLength / 2) {
+          flowPartX[i] = -riverLength / 2;
+          flowPartZ[i] = random(-waterZLimit + 10, waterZLimit - 10);
+          const resetVel = getRiverVelocity(flowPartX[i], flowPartZ[i], sceneTime);
+          flowPartVel[i].set(resetVel.x, resetVel.y);
+          flowPartMag[i] = resetVel.mag();
+        }
+      }
+
+      updateStreaklines(sceneTime);
+      updatePathlines(sceneTime);
+    }
+
+    function updateStreaklines(t) {
+      const waterZLimit = getActiveWaterHalfWidth() - 18.0;
+
+      for (let e = 0; e < streakEmitterCount; e++) {
+        const zBase = map(e, 0, streakEmitterCount - 1, -waterZLimit + 35, waterZLimit - 35);
+        emitterZ[e] = zBase;
+
+        for (let k = streakTrailLength - 1; k > 0; k--) {
+          const vel = getRiverVelocity(streakX[e][k - 1], streakZ[e][k - 1], t);
+          streakX[e][k] = streakX[e][k - 1] + vel.x * 4.2;
+          streakZ[e][k] = constrain(streakZ[e][k - 1] + vel.y * 4.2, -waterZLimit, waterZLimit);
+        }
+
+        streakX[e][0] = -riverLength / 2 + 70;
+        streakZ[e][0] = emitterZ[e];
+      }
+    }
+
+    function updatePathlines(t) {
+      const waterZLimit = getActiveWaterHalfWidth() - 18.0;
+
+      for (let p = 0; p < pathParticleCount; p++) {
+        const count = pathCount[p];
+        const curX = pathX[p][count - 1];
+        const curZ = pathZ[p][count - 1];
+
+        const vel = getRiverVelocity(curX, curZ, t);
+        const nextX = curX + vel.x * 3.8 * pathSpeedFactor[p];
+        const nextZ = constrain(curZ + vel.y * 3.8 * pathSpeedFactor[p], -waterZLimit, waterZLimit);
+
+        if (nextX > riverLength / 2 - 20) {
+          resetPathParticle(p, false);
+        } else {
+          if (count < pathHistoryLength) {
+            pathX[p][count] = nextX;
+            pathZ[p][count] = nextZ;
+            pathCount[p] = count + 1;
+          } else {
+            for (let k = 0; k < pathHistoryLength - 1; k++) {
+              pathX[p][k] = pathX[p][k + 1];
+              pathZ[p][k] = pathZ[p][k + 1];
+            }
+            pathX[p][pathHistoryLength - 1] = nextX;
+            pathZ[p][pathHistoryLength - 1] = nextZ;
+          }
+        }
+      }
+    }
+
+    // ============================================================
+    // DRAW STREAMLINES, STREAKLINES, PATHLINES & VELOCITY SPHERES
+    // ============================================================
+    function drawRiverHydrodynamics() {
+      const surfaceOffset = -3.0;
+      const waterZLimit = getActiveWaterHalfWidth() - 15.0;
+      sphereDetail(6);
+
+      // 1. STREAMLINES (Cyan)
+      if (showStreamlines) {
+        for (let s = 0; s < streamLineCount; s++) {
+          const startZ = map(s, 0, streamLineCount - 1, -waterZLimit + 25, waterZLimit - 25);
+          let curX = -riverLength / 2 + 25;
+          let curZ = startZ;
+
+          strokeWeight(1.8);
+          noFill();
+          beginShape();
+          for (let step = 0; step < 95; step++) {
+            const waveY = waterLevel + waterWave(curX, curZ) + surfaceOffset;
+            const alpha = map(Math.sin(PI * step / 95.0), 0, 1, 40, 185);
+            stroke(0, 235, 255, alpha);
+            vertex(curX, waveY, curZ);
+
+            const vel = getRiverVelocity(curX, curZ, sceneTime);
+            curX += vel.x * 6.6;
+            curZ = constrain(curZ + vel.y * 6.6, -waterZLimit, waterZLimit);
+            if (curX > riverLength / 2 - 20) break;
+          }
+          endShape();
+        }
+      }
+
+      // 2. STREAKLINES (Magenta)
+      if (showStreaklines) {
+        for (let e = 0; e < streakEmitterCount; e++) {
+          const injX = streakX[e][0];
+          const injZ = constrain(streakZ[e][0], -waterZLimit, waterZLimit);
+          const injY = waterLevel + waterWave(injX, injZ) + surfaceOffset - 2.5;
+          pushMatrix();
+          translate(injX, injY, injZ);
+          noStroke();
+          fill(255, 255, 255);
+          sphere(6.0);
+          popMatrix();
+
+          strokeWeight(2.8);
+          noFill();
+          beginShape();
+          for (let k = 0; k < streakTrailLength; k++) {
+            const sx = streakX[e][k];
+            const sz = constrain(streakZ[e][k], -waterZLimit, waterZLimit);
+            if (sx > riverLength / 2 - 15) break;
+            const sy = waterLevel + waterWave(sx, sz) + surfaceOffset - 1.5;
+            const fade = map(k, 0, streakTrailLength - 1, 240, 50);
+            stroke(255, 50, 180, fade);
+            vertex(sx, sy, sz);
+          }
+          endShape();
+        }
+      }
+
+      // 3. PATHLINES (Gold)
+      if (showPathlines) {
+        for (let p = 0; p < pathParticleCount; p++) {
+          const count = pathCount[p];
+          if (count < 2) continue;
+
+          strokeWeight(2.6);
+          noFill();
+          beginShape();
+          for (let k = 0; k < count; k++) {
+            const px = pathX[p][k];
+            const pz = constrain(pathZ[p][k], -waterZLimit, waterZLimit);
+            const py = waterLevel + waterWave(px, pz) + surfaceOffset - 2.2;
+            const alpha = map(k, 0, count - 1, 30, 235);
+            stroke(255, 195, 0, alpha);
+            vertex(px, py, pz);
+          }
+          endShape();
+        }
+      }
+
+      // 4. VELOCITY PARTICLES & DIRECTION VECTORS
+      if (showFlowlines) {
+        for (let i = 0; i < flowParticleCount; i++) {
+          const px = flowPartX[i];
+          const pz = constrain(flowPartZ[i], -waterZLimit, waterZLimit);
+          const vel = flowPartVel[i];
+          const speed = flowPartMag[i];
+
+          const particleColor = getVelocityColor(speed, 250);
+          const vectorColor   = getVelocityColor(speed, 225);
+
+          const py = waterLevel + waterWave(px, pz) + surfaceOffset - 2.2;
+
+          const sphereRadius = map(constrain(speed, minSpeedScale, maxSpeedScale), minSpeedScale, maxSpeedScale, 3.8, 5.8);
+          pushMatrix();
+          translate(px, py, pz);
+          noStroke();
+          fill(particleColor);
+          sphere(sphereRadius);
+          popMatrix();
+
+          if (speed > 0.05) {
+            const dir = vel.copy().normalize();
+            const vecLength = map(constrain(speed, minSpeedScale, maxSpeedScale), minSpeedScale, maxSpeedScale, 14.0, 56.0);
+
+            const tipX = px + dir.x * vecLength;
+            const tipZ = constrain(pz + dir.y * vecLength, -waterZLimit, waterZLimit);
+            const tipY = waterLevel + waterWave(tipX, tipZ) + surfaceOffset - 2.2;
+
+            stroke(vectorColor);
+            strokeWeight(2.4);
+            line(px, py, pz, tipX, tipY, tipZ);
+
+            const angle = Math.atan2(dir.y, dir.x);
+            const headSize = map(constrain(speed, minSpeedScale, maxSpeedScale), minSpeedScale, maxSpeedScale, 6.0, 11.5);
+            const ax1 = tipX - Math.cos(angle - 0.42) * headSize;
+            const az1 = tipZ - Math.sin(angle - 0.42) * headSize;
+            const ax2 = tipX - Math.cos(angle + 0.42) * headSize;
+            const az2 = tipZ - Math.sin(angle + 0.42) * headSize;
+
+            line(tipX, tipY, tipZ, ax1, tipY, az1);
+            line(tipX, tipY, tipZ, ax2, tipY, az2);
+          }
+        }
+      }
+    }
+
+    // ============================================================
+    // BRIDGE SUPPORTS, TRUE PARABOLIC ARCHES, DECK, RAILINGS & LIGHTS
+    // ============================================================
+    function drawBridgeSupports() {
+      const pierW = getPierWidth();
+      const ribZ = [-115.0, 0.0, 115.0];
+
+      for (let i = 0; i <= archCount; i++) {
+        const x = -bridgeLength / 2 + i * spanLength;
+        const isEndPier = (i === 0 || i === 1 || i === archCount - 1 || i === archCount);
+
+        for (let r = 0; r < ribZ.length; r++) {
+          const zPos = ribZ[r];
+
+          pushMatrix();
+          translate(x, 207.5, zPos);
+          noStroke();
+          if (isEndPier) {
+            fill(176, 122, 84);
+          } else {
+            fill(165, 115, 80);
+          }
+          box(pierW, 175, 36);
+
+          pushMatrix();
+          translate(0, 101.5, 0);
+          fill(125, 125, 115);
+          box(pierW + 16, 54, 52);
+          popMatrix();
+          popMatrix();
+        }
+
+        pushMatrix();
+        translate(x, 124, 0);
+        noStroke();
+        fill(150, 100, 70);
+        box(pierW + 6, 18, bridgeWidth - 36);
+        popMatrix();
+      }
+    }
+
+    function drawSeparatedParabolicArches() {
+      const pierW = getPierWidth();
+      const halfClearSpan = (spanLength - pierW) * 0.5 + 2.0;
+      const zCenters = [-115.0, 0.0, 115.0];
+
+      for (let i = 0; i < archCount; i++) {
+        const xStart = -bridgeLength / 2 + i * spanLength;
+        const xEnd = -bridgeLength / 2 + (i + 1) * spanLength;
+        const xCenter = (xStart + xEnd) * 0.5;
+
+        for (let c = 0; c < zCenters.length; c++) {
+          drawOneParabolicArchSpan(xCenter, halfClearSpan, zCenters[c]);
+        }
+      }
+    }
+
+    function drawOneParabolicArchSpan(xCenter, halfSpanX, zCenter) {
+      const segments = 32;
+      const archDepth = 44;
+      const spandrelDepth = 36;
+      const deckSoffitY = roadY + 44;
+
+      const zLeft = zCenter - archDepth * 0.5;
+      const zRight = zCenter + archDepth * 0.5;
+      const zSpLeft = zCenter - spandrelDepth * 0.5;
+      const zSpRight = zCenter + spandrelDepth * 0.5;
+
+      noStroke();
+
+      // 1. Spandrel wall between parabolic extrados and bridge deck soffit
+      fill(158, 106, 72);
+      beginShape(QUAD_STRIP);
+      for (let j = 0; j <= segments; j++) {
+        const u = -1.0 + 2.0 * j / segments;
+        const parabola = 1.0 - u * u;
+        const currentX = xCenter + u * halfSpanX;
+        const yOuter = archSpringY - (archRise + archThickness) * parabola;
+        vertex(currentX, deckSoffitY, zSpLeft);
+        vertex(currentX, yOuter, zSpLeft);
+      }
+      endShape();
+
+      fill(142, 92, 60);
+      beginShape(QUAD_STRIP);
+      for (let j = 0; j <= segments; j++) {
+        const u = -1.0 + 2.0 * j / segments;
+        const parabola = 1.0 - u * u;
+        const currentX = xCenter + u * halfSpanX;
+        const yOuter = archSpringY - (archRise + archThickness) * parabola;
+        vertex(currentX, deckSoffitY, zSpRight);
+        vertex(currentX, yOuter, zSpRight);
+      }
+      endShape();
+
+      // 2. Parabolic Arch Rib (Front Face)
+      fill(182, 122, 80);
+      beginShape(QUAD_STRIP);
+      for (let j = 0; j <= segments; j++) {
+        const u = -1.0 + 2.0 * j / segments;
+        const parabola = 1.0 - u * u;
+        const currentX = xCenter + u * halfSpanX;
+        const yInner = archSpringY - archRise * parabola;
+        const yOuter = archSpringY - (archRise + archThickness) * parabola;
+        vertex(currentX, yInner, zLeft);
+        vertex(currentX, yOuter, zLeft);
+      }
+      endShape();
+
+      // 3. Parabolic Arch Rib (Back Face)
+      fill(160, 100, 64);
+      beginShape(QUAD_STRIP);
+      for (let j = 0; j <= segments; j++) {
+        const u = -1.0 + 2.0 * j / segments;
+        const parabola = 1.0 - u * u;
+        const currentX = xCenter + u * halfSpanX;
+        const yInner = archSpringY - archRise * parabola;
+        const yOuter = archSpringY - (archRise + archThickness) * parabola;
+        vertex(currentX, yInner, zRight);
+        vertex(currentX, yOuter, zRight);
+      }
+      endShape();
+
+      // 4. Parabolic Intrados (Underside Barrel of the Arch)
+      fill(102, 62, 42);
+      beginShape(QUAD_STRIP);
+      for (let j = 0; j <= segments; j++) {
+        const u = -1.0 + 2.0 * j / segments;
+        const parabola = 1.0 - u * u;
+        const currentX = xCenter + u * halfSpanX;
+        const yInner = archSpringY - archRise * parabola;
+        vertex(currentX, yInner, zLeft);
+        vertex(currentX, yInner, zRight);
+      }
+      endShape();
+
+      // 5. Parabolic Extrados Top Lip
+      fill(200, 140, 94);
+      beginShape(QUAD_STRIP);
+      for (let j = 0; j <= segments; j++) {
+        const u = -1.0 + 2.0 * j / segments;
+        const parabola = 1.0 - u * u;
+        const currentX = xCenter + u * halfSpanX;
+        const yOuter = archSpringY - (archRise + archThickness) * parabola;
+        vertex(currentX, yOuter, zLeft);
+        vertex(currentX, yOuter, zRight);
+      }
+      endShape();
+    }
+
+    // ============================================================
+    // 3D PARABOLIC ARCH DISTANCE DIMENSION INDICATOR
+    // ============================================================
+    function drawBridgeArchDimensionCallout() {
+      const midIdx = Math.floor(archCount / 2);
+      const x1 = -bridgeLength / 2 + midIdx * spanLength;
+      const x2 = -bridgeLength / 2 + (midIdx + 1) * spanLength;
+      const zFace = bridgeWidth * 0.5 + 14;
+      const yDim = 252;
+
+      stroke(255, 85, 65);
+      strokeWeight(3.0);
+      line(x1, yDim - 22, zFace, x1, yDim + 18, zFace);
+      line(x2, yDim - 22, zFace, x2, yDim + 18, zFace);
+
+      strokeWeight(4.0);
+      line(x1, yDim, zFace, x2, yDim, zFace);
+
+      const arrowSize = Math.min(14.0, spanLength * 0.16);
+      line(x1, yDim, zFace, x1 + arrowSize, yDim - 7, zFace);
+      line(x1, yDim, zFace, x1 + arrowSize, yDim + 7, zFace);
+      line(x2, yDim, zFace, x2 - arrowSize, yDim - 7, zFace);
+      line(x2, yDim, zFace, x2 - arrowSize, yDim + 7, zFace);
+
+      const pierW = getPierWidth();
+      const halfClearSpan = (spanLength - pierW) * 0.5;
+      const xCenter = (x1 + x2) * 0.5;
+      stroke(255, 220, 60);
+      strokeWeight(3.2);
+      noFill();
+      beginShape();
+      for (let j = 0; j <= 32; j++) {
+        const u = -1.0 + 2.0 * j / 32.0;
+        const px = xCenter + u * halfClearSpan;
+        const py = archSpringY - archRise * (1.0 - u * u);
+        vertex(px, py, 138);
+      }
+      endShape();
+
+      const endArchIndices = [0, archCount - 1];
+      stroke(65, 245, 175, 210);
+      strokeWeight(2.6);
+      for (let idx of endArchIndices) {
+        const ex1 = -bridgeLength / 2 + idx * spanLength;
+        const ex2 = -bridgeLength / 2 + (idx + 1) * spanLength;
+        const eCenter = (ex1 + ex2) * 0.5;
+        beginShape();
+        for (let j = 0; j <= 28; j++) {
+          const u = -1.0 + 2.0 * j / 28.0;
+          const px = eCenter + u * halfClearSpan;
+          const py = archSpringY - archRise * (1.0 - u * u);
+          vertex(px, py, 138);
+        }
+        endShape();
+      }
+    }
+
+    function drawBridgeDeck() {
+      const fullDeckLength = bridgeRampStart * 2.0;
+
+      pushMatrix();
+      translate(0, roadY + 22, 0);
+      noStroke();
+
+      fill(165, 120, 85);
+      box(fullDeckLength, 44, bridgeWidth);
+
+      pushMatrix();
+      translate(0, -24, 0);
+      fill(55, 55, 53);
+      box(fullDeckLength - 10, 6, bridgeWidth - 35);
+      popMatrix();
+
+      stroke(240, 195, 55);
+      strokeWeight(3);
+      line(-fullDeckLength / 2 + 10, -27.5, -3, fullDeckLength / 2 - 10, -27.5, -3);
+      line(-fullDeckLength / 2 + 10, -27.5, 3, fullDeckLength / 2 - 10, -27.5, 3);
+
+      stroke(240, 240, 235);
+      strokeWeight(2.5);
+      const dashCount = Math.floor(fullDeckLength / 28);
+      for (let i = 0; i < dashCount; i++) {
+        const x = -fullDeckLength / 2 + 14 + i * 28;
+        line(x, -27.5, -90, x + 14, -27.5, -90);
+        line(x, -27.5, 90, x + 14, -27.5, 90);
+      }
+
+      popMatrix();
+    }
+
+    function drawBridgeRailings() {
+      const fullDeckLength = bridgeRampStart * 2.0;
+
+      for (let side = -1; side <= 1; side += 2) {
+        const zOffset = side * (bridgeWidth / 2 - 10);
+
+        pushMatrix();
+        translate(0, roadY - 10, zOffset);
+        noStroke();
+        fill(210, 205, 190);
+        box(fullDeckLength, 48, 20);
+        fill(40, 100, 65);
+        translate(0, -25, 0);
+        box(fullDeckLength + 5, 8, 25);
+        popMatrix();
+
+        const postCount = Math.floor(fullDeckLength / 14);
+        for (let i = 0; i < postCount; i++) {
+          const x = -fullDeckLength / 2 + 7 + i * 14;
+          pushMatrix();
+          translate(x, roadY - 45, zOffset);
+          fill(225, 220, 205);
+          noStroke();
+          box(10, 32, 5);
+          popMatrix();
+        }
+      }
+    }
+
+    function drawStreetLights() {
+      const fullDeckLength = bridgeRampStart * 2.0 - 40;
+      const lightCount = 15;
+      const step = fullDeckLength / (lightCount - 1);
+
+      for (let i = 0; i < lightCount; i++) {
+        const x = -fullDeckLength / 2 + i * step;
+        for (let side = -1; side <= 1; side += 2) {
+          pushMatrix();
+          translate(x, 0, side * 155);
+          noStroke();
+
+          fill(65, 65, 60);
+          pushMatrix();
+          translate(0, roadY - 72.5, 0);
+          box(5, 135, 5);
+          popMatrix();
+
+          pushMatrix();
+          translate(side * -17.5, roadY - 144, 0);
+          rotateZ(side * 0.38);
+          box(38, 4, 4);
+          popMatrix();
+
+          fill(255, 235, 170);
+          pushMatrix();
+          translate(side * -34, roadY - 151, 0);
+          sphereDetail(7);
+          sphere(8);
+          popMatrix();
+          popMatrix();
+        }
+      }
+    }
+
+    // ============================================================
+    // VEHICLES (MAIN BRIDGE + APPROACH RAMPS + BANK UNDERPASS TRAFFIC)
+    // ============================================================
+    function getVehicleHalfLength(type) {
+      if (type === 0) return 38;
+      if (type === 1) return 28;
+      if (type === 2) return 58;
+      if (type === 3) return 48;
+      return 26;
+    }
+
+    function getVehicleHalfWidth(type) {
+      if (type === 0) return 24;
+      if (type === 1) return 22;
+      if (type === 2) return 31;
+      if (type === 3) return 28;
+      return 10;
+    }
+
+    function drawVehicles() {
+      const halfTrack = approachEnd;
+      const fullTrack = halfTrack * 2.0;
+
+      for (let i = 0; i < vehicleCount; i++) {
+        if (simulationRunning) {
+          let targetSpeed = vehicleBaseSpeed[i];
+          const myHalfLen = getVehicleHalfLength(vehicleType[i]);
+
+          for (let j = 0; j < vehicleCount; j++) {
+            if (i === j) continue;
+            if (Math.abs(vehicleLane[i] - vehicleLane[j]) < 15 && vehicleDirection[i] === vehicleDirection[j]) {
+              let gap = (vehiclePosition[j] - vehiclePosition[i]) * vehicleDirection[i];
+              if (gap < 0) gap += fullTrack;
+              const minSafeGap = myHalfLen + getVehicleHalfLength(vehicleType[j]) + 45;
+              if (gap < minSafeGap) {
+                targetSpeed = Math.min(targetSpeed, vehicleSpeed[j] * 0.85);
+                if (gap < minSafeGap * 0.75) {
+                  targetSpeed = 0.2;
+                }
+              }
+            }
+          }
+
+          vehicleSpeed[i] = lerp(vehicleSpeed[i], targetSpeed, 0.15);
+          vehiclePosition[i] += vehicleSpeed[i] * vehicleDirection[i];
+
+          if (vehicleDirection[i] === 1 && vehiclePosition[i] > halfTrack) {
+            vehiclePosition[i] -= fullTrack;
+          } else if (vehicleDirection[i] === -1 && vehiclePosition[i] < -halfTrack) {
+            vehiclePosition[i] += fullTrack;
+          }
+        }
+
+        const surfY = getBridgeRoadSurfaceY(vehiclePosition[i]);
+        const pitchAng = getBridgeRoadPitch(vehiclePosition[i], vehicleDirection[i]);
+
+        pushMatrix();
+        translate(vehiclePosition[i], surfY, vehicleLane[i]);
+        if (vehicleDirection[i] === 1) {
+          rotateY(HALF_PI);
+        } else {
+          rotateY(-HALF_PI);
+        }
+        rotateX(pitchAng);
+
+        const pCenter = projectPoint3D(0, -24, 0);
+        vehScreenX[i] = pCenter.x;
+        vehScreenY[i] = pCenter.y;
+        vehVisible[i] = (vehScreenX[i] >= -80 && vehScreenX[i] <= width + 80 &&
+                         vehScreenY[i] >= -80 && vehScreenY[i] <= height + 80);
+
+        drawVehicle(vehicleType[i], vehicleColors[i]);
+
+        if (i === selectedVehicle) {
+          drawSelectedVehicleBeacon(getVehicleHalfLength(vehicleType[i]));
+        }
+
+        const vecLen = map(constrain(vehicleSpeed[i], 0.2, 6.8), 0.2, 6.8, 30.0, 145.0);
+        const vecY = -58.0;
+        const pTip = projectPoint3D(0, vecY, vecLen);
+        vecTipScreenX[i] = pTip.x;
+        vecTipScreenY[i] = pTip.y;
+
+        if (showVehicleVectors || i === selectedVehicle) {
+          drawVehicleVelocityVector3D(vehicleSpeed[i], vecLen, vecY, i === selectedVehicle);
+        }
+
+        popMatrix();
+      }
+    }
+
+    // ============================================================
+    // RIVERBANK UNDERPASS ROAD VEHICLES (THROUGH LAST PARABOLA ON BOTH SIDES)
+    // ============================================================
+    function drawBankRoadVehicles() {
+      const bankRoadW = getBankRoadWidth();
+      const vScale = getBankVehicleScale();
+      const laneOffset = bankRoadW * 0.24;
+      const fullBankTrack = bankRoadHalfLength * 2.0;
+
+      for (let i = 0; i < bankVehicleCount; i++) {
+        const side = bankVehSide[i];
+        const dir = bankVehDir[i];
+        const roadCenterX = getBankRoadCenterX(side);
+        const vehX = roadCenterX + bankVehLaneSide[i] * laneOffset;
+
+        if (simulationRunning) {
+          let targetSpeed = bankVehBaseSpeed[i];
+          const myHalfLen = getVehicleHalfLength(bankVehType[i]) * vScale;
+
+          for (let j = 0; j < bankVehicleCount; j++) {
+            if (i === j) continue;
+            if (bankVehSide[i] === bankVehSide[j] && bankVehDir[i] === bankVehDir[j]) {
+              let gap = (bankVehZ[j] - bankVehZ[i]) * dir;
+              if (gap < 0) gap += fullBankTrack;
+              const minSafeGap = myHalfLen + getVehicleHalfLength(bankVehType[j]) * vScale + 34.0;
+              if (gap < minSafeGap) {
+                targetSpeed = Math.min(targetSpeed, bankVehSpeed[j] * 0.85);
+                if (gap < minSafeGap * 0.72) {
+                  targetSpeed = 0.25;
+                }
+              }
+            }
+          }
+
+          bankVehSpeed[i] = lerp(bankVehSpeed[i], targetSpeed, 0.16);
+          bankVehZ[i] += bankVehSpeed[i] * dir;
+
+          if (dir === 1 && bankVehZ[i] > bankRoadHalfLength) {
+            bankVehZ[i] -= fullBankTrack;
+          } else if (dir === -1 && bankVehZ[i] < -bankRoadHalfLength) {
+            bankVehZ[i] += fullBankTrack;
+          }
+        }
+
+        pushMatrix();
+        translate(vehX, bankRoadSurfaceY, bankVehZ[i]);
+        if (dir === -1) {
+          rotateY(PI);
+        }
+
+        const globalId = BANK_VEH_ID_OFFSET + i;
+        const isSel = (selectedVehicle === globalId);
+
+        const pCenter = projectPoint3D(0, -22 * vScale, 0);
+        bankVehScreenX[i] = pCenter.x;
+        bankVehScreenY[i] = pCenter.y;
+        bankVehVisible[i] = (bankVehScreenX[i] >= -80 && bankVehScreenX[i] <= width + 80 &&
+                             bankVehScreenY[i] >= -80 && bankVehScreenY[i] <= height + 80);
+
+        const vecLen = map(constrain(bankVehSpeed[i], 0.2, 6.8), 0.2, 6.8, 26.0, 125.0);
+        const vecY = -52.0 * vScale;
+        const pTip = projectPoint3D(0, vecY, vecLen);
+        bankVecTipScreenX[i] = pTip.x;
+        bankVecTipScreenY[i] = pTip.y;
+
+        if (isSel) {
+          drawSelectedVehicleBeacon(getVehicleHalfLength(bankVehType[i]) * vScale + 6.0);
+        }
+
+        if (showVehicleVectors || isSel) {
+          drawVehicleVelocityVector3D(bankVehSpeed[i], vecLen, vecY, isSel);
+        }
+
+        scale(vScale);
+        drawVehicle(bankVehType[i], bankVehColors[i]);
+        popMatrix();
+      }
+    }
+
+    // ============================================================
+    // HIGH-SPEED SPORTBIKE RACER (EXACT GAP CALCULATION & THREADING)
+    // ============================================================
+    function updateBikeRacer() {
+      const halfTrack = approachEnd;
+      const fullTrack = halfTrack * 2.0;
+      const requiredTotalWidth = RACER_HALF_WIDTH * 2.0 + 3.0;
+
+      let bestZ = racerTargetZ;
+      let lowestPenalty = 1e9;
+      let bestLeftVeh = -1;
+      let bestRightVeh = -1;
+      let bestLeftEdgeZ = 10.0;
+      let bestRightEdgeZ = 156.0;
+      let bestMidZ = 91.0;
+      let bestClearGap = 146.0;
+
+      for (let candZ = -12.0; candZ <= 148.0; candZ += 2.0) {
+        let leftEdgeZ = 10.0;
+        let rightEdgeZ = 156.0;
+        let candLeftVeh = -1;
+        let candRightVeh = -1;
+        let penalty = 0.0;
+
+        for (let j = 0; j < vehicleCount; j++) {
+          let dx = vehiclePosition[j] - racerX;
+          if (dx < -halfTrack) dx += fullTrack;
+          if (dx >  halfTrack) dx -= fullTrack;
+
+          const vehHalfLen = getVehicleHalfLength(vehicleType[j]);
+          const vehHalfWid = getVehicleHalfWidth(vehicleType[j]);
+
+          if (dx > -(vehHalfLen + 38.0) && dx < 340.0) {
+            const vLeft = vehicleLane[j] - vehHalfWid;
+            const vRight = vehicleLane[j] + vehHalfWid;
+
+            if (vehicleLane[j] <= candZ) {
+              if (vRight > leftEdgeZ) {
+                leftEdgeZ = vRight;
+                candLeftVeh = j;
+              }
+            } else {
+              if (vLeft < rightEdgeZ) {
+                rightEdgeZ = vLeft;
+                candRightVeh = j;
+              }
+            }
+
+            if (vehicleDirection[j] === -1 && dx > -40.0 && dx < 420.0 && candZ < vRight + RACER_HALF_WIDTH + 10.0) {
+              penalty += 8000.0;
+            }
+          }
+        }
+
+        const clearGap = rightEdgeZ - leftEdgeZ;
+        const midZ = (leftEdgeZ + rightEdgeZ) * 0.5;
+
+        if (clearGap < requiredTotalWidth) {
+          penalty += 50000.0 + (requiredTotalWidth - clearGap) * 4000.0;
+        } else {
+          penalty += Math.abs(candZ - midZ) * 1.4;
+          penalty += Math.max(0.0, 32.0 - clearGap) * 2.2;
+        }
+
+        if (candZ < 16.0) {
+          penalty += (16.0 - candZ) * 25.0;
+        }
+
+        penalty += Math.abs(candZ - racerZ) * 0.25;
+
+        if (penalty < lowestPenalty) {
+          lowestPenalty = penalty;
+          bestZ = candZ;
+          bestLeftVeh = candLeftVeh;
+          bestRightVeh = candRightVeh;
+          bestLeftEdgeZ = leftEdgeZ;
+          bestRightEdgeZ = rightEdgeZ;
+          bestMidZ = midZ;
+          bestClearGap = clearGap;
+        }
+      }
+
+      racerLeftVehIdx = bestLeftVeh;
+      racerRightVehIdx = bestRightVeh;
+      racerGapLeftEdgeZ = bestLeftEdgeZ;
+      racerGapRightEdgeZ = bestRightEdgeZ;
+      racerCalculatedGapUnits = bestClearGap;
+      racerCalculatedMidZ = bestMidZ;
+      racerGapPassable = (bestClearGap >= requiredTotalWidth);
+      racerGapActive = (bestLeftVeh !== -1 || bestRightVeh !== -1);
+
+      if (bestLeftVeh !== -1 && bestRightVeh !== -1) {
+        racerTargetZ = bestMidZ;
+      } else {
+        racerTargetZ = constrain(bestZ, bestLeftEdgeZ + RACER_HALF_WIDTH + 6.0, bestRightEdgeZ - RACER_HALF_WIDTH - 6.0);
+      }
+
+      let sumX = 0;
+      let weightCount = 0;
+      if (bestLeftVeh !== -1) {
+        let dxL = vehiclePosition[bestLeftVeh] - racerX;
+        if (dxL < -halfTrack) dxL += fullTrack;
+        if (dxL >  halfTrack) dxL -= fullTrack;
+        sumX += racerX + dxL;
+        weightCount++;
+      }
+      if (bestRightVeh !== -1) {
+        let dxR = vehiclePosition[bestRightVeh] - racerX;
+        if (dxR < -halfTrack) dxR += fullTrack;
+        if (dxR >  halfTrack) dxR -= fullTrack;
+        sumX += racerX + dxR;
+        weightCount++;
+      }
+      racerGapDimX = (weightCount > 0) ? (sumX / weightCount) : (racerX + 70.0);
+
+      const zError = racerTargetZ - racerZ;
+      const desiredVz = constrain(zError * 0.22, -4.8, 4.8);
+      racerVz = lerp(racerVz, desiredVz, 0.32);
+      racerZ = constrain(racerZ + racerVz, -16.0, 150.0);
+
+      racerLeftClearUnits = (racerZ - RACER_HALF_WIDTH) - racerGapLeftEdgeZ;
+      racerRightClearUnits = racerGapRightEdgeZ - (racerZ + RACER_HALF_WIDTH);
+
+      let desiredVx = racerBaseSpeed + 0.45 * Math.sin(sceneTime * 1.4);
+      for (let j = 0; j < vehicleCount; j++) {
+        let dx = vehiclePosition[j] - racerX;
+        if (dx < -halfTrack) dx += fullTrack;
+        if (dx >  halfTrack) dx -= fullTrack;
+
+        const minLongGap = getVehicleHalfLength(vehicleType[j]) + 32.0;
+        const minLatGap  = getVehicleHalfWidth(vehicleType[j]) + RACER_HALF_WIDTH + 2.5;
+
+        if (dx > 0 && dx < minLongGap + 24.0 && Math.abs(racerZ - vehicleLane[j]) < minLatGap) {
+          desiredVx = Math.min(desiredVx, Math.max(vehicleSpeed[j] + 0.8, 3.8));
+        }
+      }
+
+      racerVx = lerp(racerVx, desiredVx, 0.20);
+      racerX += racerVx;
+
+      if (racerX > halfTrack) {
+        racerX -= fullTrack;
+        racerTrailCount = 0;
+      }
+
+      racerSpeed = Math.sqrt(racerVx * racerVx + racerVz * racerVz);
+      racerYawAngle = Math.atan2(racerVz, racerVx);
+      const targetLean = constrain(-racerVz * 0.115, -0.52, 0.52);
+      racerLeanAngle = lerp(racerLeanAngle, targetLean, 0.26);
+
+      if (racerTrailCount < racerTrailLength) {
+        racerTrailX[racerTrailCount] = racerX;
+        racerTrailZ[racerTrailCount] = racerZ;
+        racerTrailCount++;
+      } else {
+        for (let k = 0; k < racerTrailLength - 1; k++) {
+          racerTrailX[k] = racerTrailX[k + 1];
+          racerTrailZ[k] = racerTrailZ[k + 1];
+        }
+        racerTrailX[racerTrailLength - 1] = racerX;
+        racerTrailZ[racerTrailLength - 1] = racerZ;
+      }
+    }
+
+    function drawBikeRacer() {
+      if (simulationRunning) {
+        updateBikeRacer();
+      }
+
+      if (racerTrailCount > 1) {
+        noFill();
+        strokeWeight(3.2);
+        beginShape();
+        for (let k = 0; k < racerTrailCount; k++) {
+          const alpha = map(k, 0, racerTrailCount - 1, 15, 195);
+          stroke(255, 85, 35, alpha);
+          const trailY = getBridgeRoadSurfaceY(racerTrailX[k]) - 6.0;
+          vertex(racerTrailX[k], trailY, racerTrailZ[k]);
+        }
+        endShape();
+      }
+
+      const surfY = getBridgeRoadSurfaceY(racerX);
+      const pitchAng = getBridgeRoadPitch(racerX, 1);
+
+      pushMatrix();
+      translate(racerX, surfY, racerZ);
+
+      rotateY(HALF_PI + racerYawAngle);
+      rotateX(pitchAng);
+
+      const pCenter = projectPoint3D(0, -24, 0);
+      racerScreenX = pCenter.x;
+      racerScreenY = pCenter.y;
+      racerVisible = (racerScreenX >= -80 && racerScreenX <= width + 80 &&
+                      racerScreenY >= -80 && racerScreenY <= height + 80);
+
+      if (selectedVehicle === RACER_ID) {
+        drawSelectedVehicleBeacon(34);
+      }
+
+      const vecLen = map(constrain(racerSpeed, 0.2, 7.2), 0.2, 7.2, 30.0, 158.0);
+      const vecY = -58.0;
+      const pTip = projectPoint3D(0, vecY, vecLen);
+      racerVecTipScreenX = pTip.x;
+      racerVecTipScreenY = pTip.y;
+
+      if (showVehicleVectors || selectedVehicle === RACER_ID) {
+        drawVehicleVelocityVector3D(racerSpeed, vecLen, vecY, selectedVehicle === RACER_ID);
+      }
+
+      rotateZ(racerLeanAngle);
+      drawSportbikeMesh();
+
+      popMatrix();
+    }
+
+    // ============================================================
+    // 3D INTER-VEHICLE CAD DIMENSION LINES & GAP THREADING GUIDE
+    // ============================================================
+    function drawVehicleDimensionLines() {
+      gapDimVisible = false;
+      subGapVisible = false;
+      trafficDimCount = 0;
+
+      if (!showGapDimensions) return;
+
+      const halfTrack = approachEnd;
+      const fullTrack = halfTrack * 2.0;
+
+      // 1. PRIMARY LATERAL DIMENSION LINE BETWEEN FLANKING VEHICLES
+      if (racerGapActive && (racerLeftVehIdx !== -1 || racerRightVehIdx !== -1)) {
+        const z1 = racerGapLeftEdgeZ;
+        const z2 = racerGapRightEdgeZ;
+        const zMid = racerCalculatedMidZ;
+        const xDim = racerGapDimX;
+        const localSurfY = getBridgeRoadSurfaceY(xDim);
+        const yDim = localSurfY - 36;
+
+        const dimCol = racerGapPassable ? color(35, 255, 175, 245) : color(255, 80, 65, 245);
+
+        stroke(dimCol);
+        strokeWeight(2.2);
+        line(xDim, yDim - 8, z1, xDim, localSurfY - 2, z1);
+        line(xDim, yDim - 8, z2, xDim, localSurfY - 2, z2);
+
+        if (racerLeftVehIdx !== -1) {
+          const lx = vehiclePosition[racerLeftVehIdx];
+          const lHalf = getVehicleHalfLength(vehicleType[racerLeftVehIdx]);
+          const ly = getBridgeRoadSurfaceY(lx) - 3;
+          line(lx - lHalf, ly, z1, lx + lHalf, ly, z1);
+        }
+        if (racerRightVehIdx !== -1) {
+          const rx = vehiclePosition[racerRightVehIdx];
+          const rHalf = getVehicleHalfLength(vehicleType[racerRightVehIdx]);
+          const ry = getBridgeRoadSurfaceY(rx) - 3;
+          line(rx - rHalf, ry, z2, rx + rHalf, ry, z2);
+        }
+
+        strokeWeight(3.4);
+        line(xDim, yDim, z1, xDim, yDim, z2);
+
+        const arr = Math.min(7.5, Math.abs(z2 - z1) * 0.25);
+        line(xDim, yDim, z1, xDim - arr * 0.65, yDim, z1 + arr);
+        line(xDim, yDim, z1, xDim + arr * 0.65, yDim, z1 + arr);
+        line(xDim, yDim, z2, xDim - arr * 0.65, yDim, z2 - arr);
+        line(xDim, yDim, z2, xDim + arr * 0.65, yDim, z2 - arr);
+
+        noStroke();
+        fill(255, 235, 65, 250);
+        pushMatrix();
+        translate(xDim, yDim, zMid);
+        sphereDetail(8);
+        sphere(4.5);
+        popMatrix();
+
+        stroke(255, 235, 65, 220);
+        strokeWeight(2.6);
+        const guideStartX = racerX + 26;
+        const guideEndX = xDim + 85;
+        if (guideEndX > guideStartX) {
+          const segs = 12;
+          for (let s = 0; s < segs; s += 2) {
+            const t1 = s / segs;
+            const t2 = (s + 1) / segs;
+            const gx1 = lerp(guideStartX, guideEndX, t1);
+            const gx2 = lerp(guideStartX, guideEndX, t2);
+            const gz1 = lerp(racerZ, zMid, Math.min(1.0, t1 * 1.35));
+            const gz2 = lerp(racerZ, zMid, Math.min(1.0, t2 * 1.35));
+            line(gx1, getBridgeRoadSurfaceY(gx1) - 5, gz1, gx2, getBridgeRoadSurfaceY(gx2) - 5, gz2);
+          }
+        }
+
+        const pGap = projectPoint3D(xDim, yDim - 14, zMid);
+        gapDimScreenX = pGap.x;
+        gapDimScreenY = pGap.y;
+        gapDimVisible = (gapDimScreenX >= -80 && gapDimScreenX <= width + 80 &&
+                         gapDimScreenY >= -80 && gapDimScreenY <= height + 80);
+
+        const longOffset = Math.abs(racerX - xDim);
+        if (longOffset < 135 && racerZ > z1 && racerZ < z2) {
+          const bikeLeftZ = racerZ - RACER_HALF_WIDTH;
+          const bikeRightZ = racerZ + RACER_HALF_WIDTH;
+          const ySub = getBridgeRoadSurfaceY(racerX) - 12;
+
+          stroke(255, 215, 65, 235);
+          strokeWeight(2.2);
+          if (bikeLeftZ > z1 + 1.0) {
+            line(racerX, ySub, z1, racerX, ySub, bikeLeftZ);
+            line(racerX, ySub - 4, bikeLeftZ, racerX, ySub + 4, bikeLeftZ);
+          }
+          if (z2 > bikeRightZ + 1.0) {
+            line(racerX, ySub, bikeRightZ, racerX, ySub, z2);
+            line(racerX, ySub - 4, bikeRightZ, racerX, ySub + 4, bikeRightZ);
+          }
+
+          const pSub = projectPoint3D(racerX, ySub - 12, racerZ);
+          subGapScreenX = pSub.x;
+          subGapScreenY = pSub.y;
+          subGapVisible = (subGapScreenX >= -80 && subGapScreenX <= width + 80 &&
+                           subGapScreenY >= -80 && subGapScreenY <= height + 80);
+        }
+      }
+
+      // 2. LONGITUDINAL & LATERAL DIMENSION LINES BETWEEN TRAFFIC VEHICLES
+      for (let i = 0; i < vehicleCount; i++) {
+        if (trafficDimCount >= MAX_TRAFFIC_DIMS) break;
+
+        const xi = vehiclePosition[i];
+        const zi = vehicleLane[i];
+        const diri = vehicleDirection[i];
+        const halfLenI = getVehicleHalfLength(vehicleType[i]);
+        const halfWidI = getVehicleHalfWidth(vehicleType[i]);
+
+        let closestAhead = -1;
+        let minLongGap = 1e9;
+
+        for (let j = 0; j < vehicleCount; j++) {
+          if (i === j) continue;
+          if (Math.abs(zi - vehicleLane[j]) < 10 && diri === vehicleDirection[j]) {
+            let centerDist = (vehiclePosition[j] - xi) * diri;
+            if (centerDist < 0) centerDist += fullTrack;
+            const clearBumperGap = centerDist - halfLenI - getVehicleHalfLength(vehicleType[j]);
+            if (clearBumperGap > 18.0 && clearBumperGap < minLongGap) {
+              minLongGap = clearBumperGap;
+              closestAhead = j;
+            }
+          }
+        }
+
+        if (closestAhead !== -1 && minLongGap < 185.0) {
+          const xFrontI = xi + diri * halfLenI;
+          const xRearJ  = xFrontI + diri * minLongGap;
+          if (Math.abs(xFrontI) < bridgeRampStart && Math.abs(xRearJ) < bridgeRampStart) {
+            const surfY = getBridgeRoadSurfaceY((xFrontI + xRearJ) * 0.5);
+            const yDim = surfY - 12;
+            const zOff = zi + diri * (halfWidI * 0.45);
+
+            stroke(135, 215, 255, 175);
+            strokeWeight(1.6);
+            line(xFrontI, surfY - 2, zOff, xFrontI, yDim - 5, zOff);
+            line(xRearJ,  surfY - 2, zOff, xRearJ,  yDim - 5, zOff);
+            line(xFrontI, yDim, zOff, xRearJ, yDim, zOff);
+
+            const a = 5.0 * diri;
+            line(xFrontI, yDim, zOff, xFrontI + a, yDim, zOff - 3.2);
+            line(xFrontI, yDim, zOff, xFrontI + a, yDim, zOff + 3.2);
+            line(xRearJ,  yDim, zOff, xRearJ  - a, yDim, zOff - 3.2);
+            line(xRearJ,  yDim, zOff, xRearJ  - a, yDim, zOff + 3.2);
+
+            const midX = (xFrontI + xRearJ) * 0.5;
+            const pDim = projectPoint3D(midX, yDim - 6, zOff);
+            if (pDim.x >= 20 && pDim.x <= width - 20 && pDim.y >= 20 && pDim.y <= height - 20) {
+              trafficDimScreenX[trafficDimCount] = pDim.x;
+              trafficDimScreenY[trafficDimCount] = pDim.y;
+              trafficDimMeters[trafficDimCount] = minLongGap * UNIT_TO_METERS;
+              trafficDimIsLateral[trafficDimCount] = false;
+              trafficDimCount++;
+            }
+          }
+        }
+
+        if (trafficDimCount < MAX_TRAFFIC_DIMS && Math.abs(Math.abs(zi) - 54.0) < 8.0 && Math.abs(xi) < bridgeRampStart) {
+          const targetOuterZ = (zi > 0) ? 128.0 : -128.0;
+          for (let j = 0; j < vehicleCount; j++) {
+            if (Math.abs(vehicleLane[j] - targetOuterZ) < 8.0) {
+              const dxPair = Math.abs(vehiclePosition[j] - xi);
+              if (dxPair < 45.0) {
+                const zInner = (zi > 0) ? (zi + halfWidI) : (zi - halfWidI);
+                const zOuter = (zi > 0) ? (vehicleLane[j] - getVehicleHalfWidth(vehicleType[j]))
+                                        : (vehicleLane[j] + getVehicleHalfWidth(vehicleType[j]));
+                const latClear = Math.abs(zOuter - zInner);
+                const midX = (xi + vehiclePosition[j]) * 0.5;
+                const surfY = getBridgeRoadSurfaceY(midX);
+                const yDim = surfY - 22;
+
+                stroke(255, 200, 95, 195);
+                strokeWeight(1.8);
+                line(midX, surfY - 2, zInner, midX, yDim - 5, zInner);
+                line(midX, surfY - 2, zOuter, midX, yDim - 5, zOuter);
+                line(midX, yDim, zInner, midX, yDim, zOuter);
+
+                const sgn = (zOuter > zInner) ? 1.0 : -1.0;
+                line(midX, yDim, zInner, midX - 3.2, yDim, zInner + 4.5 * sgn);
+                line(midX, yDim, zInner, midX + 3.2, yDim, zInner + 4.5 * sgn);
+                line(midX, yDim, zOuter, midX - 3.2, yDim, zOuter - 4.5 * sgn);
+                line(midX, yDim, zOuter, midX + 3.2, yDim, zOuter - 4.5 * sgn);
+
+                const zMidPair = (zInner + zOuter) * 0.5;
+                const pLat = projectPoint3D(midX, yDim - 6, zMidPair);
+                if (pLat.x >= 20 && pLat.x <= width - 20 && pLat.y >= 20 && pLat.y <= height - 20) {
+                  trafficDimScreenX[trafficDimCount] = pLat.x;
+                  trafficDimScreenY[trafficDimCount] = pLat.y;
+                  trafficDimMeters[trafficDimCount] = latClear * UNIT_TO_METERS;
+                  trafficDimIsLateral[trafficDimCount] = true;
+                  trafficDimCount++;
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    function drawSportbikeMesh() {
+      noStroke();
+
+      // Rear & Front Racing Slick Tires
+      fill(22, 22, 24);
+      pushMatrix();
+      translate(0, -9, -19);
+      rotateZ(HALF_PI);
+      cylinder(9, 8);
+      popMatrix();
+
+      pushMatrix();
+      translate(0, -9, 20);
+      rotateZ(HALF_PI);
+      cylinder(9, 7);
+      popMatrix();
+
+      // Brake Discs & Swingarm
+      fill(175, 180, 190);
+      pushMatrix();
+      translate(0, -9, -19);
+      rotateZ(HALF_PI);
+      cylinder(5.5, 9);
+      popMatrix();
+
+      pushMatrix();
+      translate(0, -9, 20);
+      rotateZ(HALF_PI);
+      cylinder(5.5, 8);
+      popMatrix();
+
+      // Front Forks
+      stroke(215, 185, 65);
+      strokeWeight(3);
+      line(-3.5, -9, 20, -3.5, -24, 11);
+      line( 3.5, -9, 20,  3.5, -24, 11);
+      noStroke();
+
+      // Lower Belly Pan
+      fill(30, 32, 36);
+      pushMatrix();
+      translate(0, -13, 1);
+      box(12, 8, 28);
+      popMatrix();
+
+      // Main Aerodynamic Fairing & Fuel Tank
+      fill(255, 55, 25);
+      pushMatrix();
+      translate(0, -21, 5);
+      box(13, 12, 26);
+      popMatrix();
+
+      // White Racing Stripe Accents
+      fill(245, 248, 255);
+      pushMatrix();
+      translate(0, -22, 6);
+      box(13.6, 4, 22);
+      popMatrix();
+
+      // Upswept Tail Cowl
+      fill(255, 55, 25);
+      pushMatrix();
+      translate(0, -25, -15);
+      rotateX(-0.28);
+      box(10, 7, 16);
+      popMatrix();
+
+      // Tinted Aerodynamic Windscreen
+      fill(60, 195, 235, 185);
+      pushMatrix();
+      translate(0, -29, 13);
+      rotateX(0.55);
+      box(11, 9, 2);
+      popMatrix();
+
+      // Twin Titanium Exhaust Pipes
+      fill(185, 190, 200);
+      pushMatrix();
+      translate(-5.5, -16, -16);
+      rotateX(-0.22);
+      box(2.8, 2.8, 16);
+      popMatrix();
+
+      // Tucked-in Sportbike Rider
+      fill(28, 32, 42);
+      pushMatrix();
+      translate(0, -31, -2);
+      rotateX(0.65);
+      box(12, 18, 11);
+      popMatrix();
+
+      // Rider Racing Back Hump
+      fill(255, 215, 35);
+      pushMatrix();
+      translate(0, -34, -4);
+      rotateX(0.65);
+      box(7.5, 11, 5);
+      popMatrix();
+
+      // Full-Face Aerodynamic Racing Helmet
+      fill(245, 248, 255);
+      pushMatrix();
+      translate(0, -40, 7);
+      sphereDetail(9);
+      sphere(7.0);
+      popMatrix();
+
+      // Reflective Iridium Visor
+      fill(20, 220, 255);
+      pushMatrix();
+      translate(0, -40, 12.2);
+      box(8.8, 4.5, 4);
+      popMatrix();
+
+      // High-Intensity LED Headlight & Ground Beam Cone
+      fill(220, 250, 255);
+      pushMatrix();
+      translate(0, -21, 18.5);
+      sphereDetail(7);
+      sphere(4.2);
+      popMatrix();
+
+      fill(190, 240, 255, 42);
+      beginShape(TRIANGLES);
+      vertex(0, -21, 19);
+      vertex(-20, -4, 135);
+      vertex( 20, -4, 135);
+      endShape();
+
+      // Bright LED Tail Light
+      fill(255, 25, 25);
+      pushMatrix();
+      translate(0, -26, -23);
+      box(7, 3.5, 2);
+      popMatrix();
+    }
+
+    function drawSelectedVehicleBeacon(halfLen) {
+      const radius = halfLen + 18 + Math.sin(frameCount * 0.18) * 4.0;
+      noFill();
+      stroke(255, 225, 55, 235);
+      strokeWeight(3.5);
+      beginShape();
+      for (let a = 0; a <= 32; a++) {
+        const ang = TWO_PI * a / 32.0;
+        vertex(Math.cos(ang) * radius, -4, Math.sin(ang) * radius);
+      }
+      endShape();
+    }
+
+    function drawVehicleVelocityVector3D(spd, vecLen, vecY, isSelected) {
+      const vecCol = isSelected ? color(255, 235, 65, 250) : getVehicleSpeedColor(spd, 235);
+
+      noStroke();
+      fill(vecCol);
+      pushMatrix();
+      translate(0, vecY, 0);
+      sphereDetail(7);
+      sphere(isSelected ? 5.5 : 4.2);
+      popMatrix();
+
+      stroke(vecCol);
+      strokeWeight(isSelected ? 4.5 : 3.2);
+      line(0, vecY, 0, 0, vecY, vecLen);
+
+      const headLen = map(constrain(spd, 0.2, 7.2), 0.2, 7.2, 11.0, 24.0);
+      const headWidth = headLen * 0.55;
+      line(0, vecY, vecLen, -headWidth, vecY, vecLen - headLen);
+      line(0, vecY, vecLen,  headWidth, vecY, vecLen - headLen);
+      line(0, vecY, vecLen, 0, vecY - headWidth * 0.7, vecLen - headLen);
+      line(0, vecY, vecLen, 0, vecY + headWidth * 0.7, vecLen - headLen);
+    }
+
+    function drawVehicle(type, bodyColor) {
+      noStroke();
+
+      if (type === 0) {
+        fill(bodyColor);
+        pushMatrix();
+        translate(0, -18, 0);
+        box(48, 25, 75);
+        popMatrix();
+
+        pushMatrix();
+        translate(0, -35, -3);
+        fill(95, 145, 165);
+        box(38, 19, 38);
+        popMatrix();
+
+        drawWheels(22, -9, 24);
+        drawVehicleLights(19, -18, 38);
+      }
+
+      if (type === 1) {
+        fill(30, 35, 30);
+        pushMatrix();
+        translate(0, -19, 0);
+        box(44, 25, 55);
+        popMatrix();
+
+        fill(235, 165, 20);
+        pushMatrix();
+        translate(0, -31, 0);
+        box(42, 19, 53);
+        popMatrix();
+
+        fill(90, 145, 165);
+        pushMatrix();
+        translate(0, -38, 12);
+        box(32, 13, 3);
+        popMatrix();
+
+        drawWheels(20, -8, 18);
+        drawVehicleLights(17, -18, 28);
+      }
+
+      if (type === 2) {
+        fill(bodyColor);
+        pushMatrix();
+        translate(0, -32, 0);
+        box(62, 49, 115);
+        popMatrix();
+
+        for (let i = 0; i < 5; i++) {
+          pushMatrix();
+          translate(0, -41, -46 + i * 21);
+          fill(100, 150, 170);
+          box(63, 15, 3);
+          popMatrix();
+        }
+        pushMatrix();
+        translate(0, -45, 58);
+        fill(80, 140, 160);
+        box(50, 20, 3);
+        popMatrix();
+
+        drawWheels(30, -11, 42);
+        drawVehicleLights(25, -18, 58);
+      }
+
+      if (type === 3) {
+        fill(bodyColor);
+        pushMatrix();
+        translate(0, -28, 0);
+        box(56, 42, 95);
+        popMatrix();
+
+        pushMatrix();
+        translate(0, -38, 24);
+        fill(95, 145, 165);
+        box(46, 16, 3);
+        popMatrix();
+
+        drawWheels(27, -10, 34);
+        drawVehicleLights(22, -18, 48);
+      }
+
+      if (type === 4) {
+        stroke(35, 35, 35);
+        strokeWeight(5);
+        line(0, -10, -20, 0, -10, 20);
+        noStroke();
+
+        fill(25, 25, 25);
+        pushMatrix();
+        translate(0, -8, -19);
+        rotateZ(HALF_PI);
+        cylinder(8, 7);
+        popMatrix();
+
+        pushMatrix();
+        translate(0, -8, 19);
+        rotateZ(HALF_PI);
+        cylinder(8, 7);
+        popMatrix();
+
+        fill(190, 35, 25);
+        pushMatrix();
+        translate(0, -20, 0);
+        box(15, 14, 28);
+        popMatrix();
+
+        fill(45, 50, 55);
+        pushMatrix();
+        translate(0, -33, -2);
+        box(12, 22, 12);
+        popMatrix();
+
+        fill(210, 190, 45);
+        pushMatrix();
+        translate(0, -49, 4);
+        sphereDetail(7);
+        sphere(8);
+        popMatrix();
+
+        noStroke();
+        fill(255, 245, 180);
+        pushMatrix();
+        translate(0, -22, 24);
+        sphere(4.5);
+        popMatrix();
+
+        fill(255, 35, 20);
+        pushMatrix();
+        translate(0, -19, -24);
+        box(7, 5, 2);
+        popMatrix();
+      }
+    }
+
+    function drawVehicleLights(halfWidth, lampY, frontZ) {
+      noStroke();
+
+      fill(255, 245, 190);
+      pushMatrix();
+      translate(-halfWidth, lampY, frontZ + 0.5);
+      box(8, 6, 3);
+      popMatrix();
+
+      pushMatrix();
+      translate(halfWidth, lampY, frontZ + 0.5);
+      box(8, 6, 3);
+      popMatrix();
+
+      fill(255, 235, 150, 35);
+      beginShape(TRIANGLES);
+      vertex(-halfWidth - 3, lampY, frontZ + 2);
+      vertex(-halfWidth - 26, lampY + 12, frontZ + 105);
+      vertex(-halfWidth + 22, lampY + 12, frontZ + 105);
+
+      vertex(halfWidth - 3, lampY, frontZ + 2);
+      vertex(halfWidth - 22, lampY + 12, frontZ + 105);
+      vertex(halfWidth + 26, lampY + 12, frontZ + 105);
+      endShape();
+
+      fill(255, 35, 20);
+      pushMatrix();
+      translate(-halfWidth, lampY, -frontZ - 0.5);
+      box(7, 6, 3);
+      popMatrix();
+
+      pushMatrix();
+      translate(halfWidth, lampY, -frontZ - 0.5);
+      box(7, 6, 3);
+      popMatrix();
+    }
+
+    function drawWheels(x, y, z) {
+      fill(25, 25, 25);
+      const r = Math.abs(y);
+      for (let side = -1; side <= 1; side += 2) {
+        for (let front = -1; front <= 1; front += 2) {
+          pushMatrix();
+          translate(side * x, y, front * z);
+          rotateZ(HALF_PI);
+          cylinder(r, 8);
+          popMatrix();
+        }
+      }
+    }
+
+    function drawWaterFoam() {
+      strokeWeight(2);
+      const activeHalfW = getActiveWaterHalfWidth() - 25.0;
+      for (let i = 0; i < 120; i++) {
+        const x = -riverLength / 2 + ((sceneTime * 95 + i * 113) % riverLength);
+        const z = -activeHalfW + randomStable(i + 80) * (activeHalfW * 2.0);
+        const y = waterLevel - 2.5;
+
+        stroke(230, 235, 225, 85);
+        line(x, y + waterWave(x, z), z, x + 20, y + waterWave(x + 20, z), z + 1.5);
+      }
+    }
+
+    // ============================================================
+    // 2D CANVAS HUD HELPERS
+    // ============================================================
+    function roundRect(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    }
+
+    function setFont(size, weight = "600") {
+      ctx.font = `${weight} ${size}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    }
+
+    function fitText(text, maxWidth, baseSize, weight = "600") {
+      let sz = baseSize;
+      setFont(sz, weight);
+      while (ctx.measureText(text).width > maxWidth && sz > 7.5) {
+        sz -= 0.5;
+        setFont(sz, weight);
+      }
+    }
+
+    function drawGuiToggleButton() {
+      const bx = guiToggleX;
+      const by = guiToggleY;
+      const bw = guiToggleW;
+      const bh = guiToggleH;
+
+      roundRect(bx, by, bw, bh, 8);
+      ctx.fillStyle = guiVisible ? "rgba(22, 36, 50, 0.92)" : "rgba(15, 25, 35, 0.88)";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = guiVisible ? "rgba(120, 210, 255, 0.85)" : "rgba(255, 215, 85, 0.92)";
+      ctx.stroke();
+
+      // Eye Icon on left side of button
+      const eyeCx = bx + 17;
+      const eyeCy = by + bh * 0.5;
+      ctx.strokeStyle = guiVisible ? "rgb(140, 215, 255)" : "rgb(255, 220, 95)";
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(eyeCx - 8, eyeCy);
+      ctx.quadraticCurveTo(eyeCx, eyeCy - 6.5, eyeCx + 8, eyeCy);
+      ctx.quadraticCurveTo(eyeCx, eyeCy + 6.5, eyeCx - 8, eyeCy);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(eyeCx, eyeCy, 2.4, 0, TWO_PI);
+      ctx.fillStyle = guiVisible ? "rgb(140, 215, 255)" : "rgb(255, 220, 95)";
+      ctx.fill();
+
+      if (guiVisible) {
+        // Slash across eye indicating click will hide GUI
+        ctx.beginPath();
+        ctx.moveTo(eyeCx - 7, eyeCy + 6);
+        ctx.lineTo(eyeCx + 7, eyeCy - 6);
+        ctx.strokeStyle = "rgb(255, 115, 95)";
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+      }
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = guiVisible ? "#ffffff" : "rgb(255, 235, 135)";
+      setFont(10.5, "700");
+      ctx.fillText(guiVisible ? "HIDE GUI" : "SHOW GUI", bx + bw * 0.5 + 9, by + bh * 0.5 + 0.5);
+    }
+
+    // ============================================================
+    // HUD, VEHICLE & RACER OVERLAYS, DIMENSION LABELS & SPEEDOMETER
+    // ============================================================
+    function drawInformation() {
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, width, height);
+
+      // When GUI is hidden, render only the SHOW GUI toggle pill and exit
+      if (!guiVisible) {
+        drawGuiToggleButton();
+        ctx.restore();
+        return;
+      }
+
+      // 1. Floating 2D Inter-Vehicle Dimension Callout Labels
+      if (showGapDimensions) {
+        drawVehicleDimensionLabels();
+      }
+
+      // 2. Floating 2D Vehicle & Racer Speed + Vector Magnitude/Direction Labels
+      drawVehicleTelemetryOverlays();
+
+      // 3. Top Header & Fluid Velocity Scale Card
+      const panelW = width - 32;
+      roundRect(16, 12, panelW, 112, 10);
+      ctx.fillStyle = "rgba(15, 25, 35, 0.84)";
+      ctx.fill();
+
+      const headerLeftMaxW = panelW - guiToggleW - 32;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillStyle = "#ffffff";
+      fitText("VAIGAI RIVER BRIDGE - MADURAI", headerLeftMaxW, 18, "700");
+      ctx.fillText("VAIGAI RIVER BRIDGE - MADURAI", 28, 18);
+
+      const statusStr = simulationRunning ? "RUNNING" : "PAUSED";
+      const regimeStr = (flowRegime === 0)
+        ? "STEADY FLOW"
+        : ((flowRegime === 1)
+        ? "LAMINAR FLOW"
+        : "TURBULENT FLOW");
+      const line1 = `STATE: ${statusStr}  |  REGIME: ${regimeStr}  |  ARCHES: ${archCount}`;
+      ctx.fillStyle = "rgb(220, 235, 245)";
+      fitText(line1, headerLeftMaxW, 12, "600");
+      ctx.fillText(line1, 28, 42);
+
+      const line2 = `ARCH: ${nf(spanLength, 1, 1)} m  |  RISE: ${nf(archRise, 1, 1)} m  |  TAP ANY VEHICLE OR RACER FOR SPEEDOMETER`;
+      ctx.fillStyle = "rgb(255, 220, 110)";
+      fitText(line2, panelW - 24, 12, "600");
+      ctx.fillText(line2, 28, 60);
+
+      // Velocity Color Legend Bar
+      const barX = 28;
+      const barY = 82;
+      const barW = Math.min(panelW - 24, 380);
+      const barH = 10;
+      const steps = 40;
+      const stepW = barW / steps;
+      for (let s = 0; s < steps; s++) {
+        const spd = map(s, 0, steps - 1, minSpeedScale, maxSpeedScale);
+        ctx.fillStyle = rgbaStr(getVelocityColor(spd, 255));
+        ctx.fillRect(barX + s * stepW, barY, stepW + 1, barH);
+      }
+
+      setFont(10, "600");
+      ctx.fillStyle = "rgb(140, 195, 255)";
+      ctx.textAlign = "left";
+      ctx.fillText("LOW |V| (BLUE)", barX, barY + 13);
+
+      ctx.fillStyle = "rgb(255, 235, 90)";
+      ctx.textAlign = "center";
+      ctx.fillText("MED (YELLOW)", barX + barW * 0.5, barY + 13);
+
+      ctx.fillStyle = "rgb(255, 90, 75)";
+      ctx.textAlign = "right";
+      ctx.fillText("HIGH |V| (RED)", barX + barW, barY + 13);
+
+      // 4. Draw 10 Interactive Toggle & Flow Regime Buttons
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      for (let i = 0; i < 10; i++) {
+        let active = false;
+        let accentColor = color(150);
+
+        if (i === 0) { active = showStreamlines; accentColor = color(0, 235, 255); }
+        if (i === 1) { active = showStreaklines; accentColor = color(255, 50, 180); }
+        if (i === 2) { active = showPathlines; accentColor = color(255, 195, 0); }
+        if (i === 3) { active = showFlowlines; accentColor = color(255, 145, 20); }
+        if (i === 4) { active = (flowRegime === 0); accentColor = color(120, 210, 255); }
+        if (i === 5) { active = (flowRegime === 1); accentColor = color(130, 245, 180); }
+        if (i === 6) { active = (flowRegime === 2); accentColor = color(255, 110, 90); }
+        if (i === 7) { active = showAllVehicleSpeeds; accentColor = color(95, 235, 145); }
+        if (i === 8) { active = showVehicleVectors; accentColor = color(255, 210, 65); }
+        if (i === 9) { active = showGapDimensions; accentColor = color(35, 255, 175); }
+
+        roundRect(btnX[i], btnY[i], btnW[i], btnH[i], 8);
+        ctx.lineWidth = 2;
+        if (active) {
+          ctx.strokeStyle = rgbaStr(accentColor, 255);
+          ctx.fillStyle = "rgba(20, 32, 44, 0.90)";
+        } else {
+          ctx.strokeStyle = "rgba(100, 115, 130, 0.63)";
+          ctx.fillStyle = "rgba(20, 28, 36, 0.65)";
+        }
+        ctx.fill();
+        ctx.stroke();
+
+        if (i < 4 || i >= 7) {
+          ctx.beginPath();
+          ctx.arc(btnX[i] + 12, btnY[i] + btnH[i] / 2, 4.5, 0, TWO_PI);
+          ctx.fillStyle = rgbaStr(accentColor, 255);
+          ctx.fill();
+
+          ctx.fillStyle = active ? "#ffffff" : "rgb(165, 165, 165)";
+          fitText(btnLabels[i], btnW[i] - 24, 11, "600");
+          ctx.fillText(btnLabels[i], btnX[i] + btnW[i] / 2 + 7, btnY[i] + btnH[i] / 2);
+        } else {
+          ctx.fillStyle = active ? rgbaStr(accentColor, 255) : "rgb(175, 175, 175)";
+          fitText(btnLabels[i], btnW[i] - 12, 11, "600");
+          ctx.fillText(btnLabels[i], btnX[i] + btnW[i] / 2, btnY[i] + btnH[i] / 2);
+        }
+      }
+
+      // 5. Draw Large Full-Width Smooth Sliders
+      drawLargeArchSliders();
+
+      // 6. Draw Interactive Speedometer Dial when any vehicle or the bike racer is touched
+      const validTrafficSel = (selectedVehicle >= 0 && selectedVehicle < vehicleCount);
+      const validRacerSel = (selectedVehicle === RACER_ID);
+      const validBankSel = (selectedVehicle >= BANK_VEH_ID_OFFSET && selectedVehicle < BANK_VEH_ID_OFFSET + bankVehicleCount);
+      if (validTrafficSel || validRacerSel || validBankSel) {
+        drawSelectedVehicleSpeedometer(selectedVehicle);
+      }
+
+      // 7. Draw HIDE GUI Toggle Button in Top-Right
+      drawGuiToggleButton();
+
+      ctx.restore();
+    }
+
+    function drawVehicleDimensionLabels() {
+      const topHudLimit = sliderY[1] + sliderH[1] + 8;
+      const bottomHudLimit = (selectedVehicle !== -1) ? (dialCardY - 8) : (height - 12);
+
+      // A) Subtle CAD spacing badges for traffic bumper-to-bumper & lane-to-lane dimension lines
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      setFont(9, "600");
+      for (let k = 0; k < trafficDimCount; k++) {
+        const sx = trafficDimScreenX[k];
+        const sy = trafficDimScreenY[k];
+        if (sy < topHudLimit || sy > bottomHudLimit) continue;
+
+        const tag = `${nf(trafficDimMeters[k], 1, 1)}m`;
+        const tw = ctx.measureText(tag).width + 8;
+        const th = 14;
+
+        roundRect(sx - tw * 0.5, sy - th * 0.5, tw, th, 4);
+        ctx.fillStyle = "rgba(12, 22, 32, 0.73)";
+        ctx.fill();
+
+        ctx.fillStyle = trafficDimIsLateral[k] ? "rgb(255, 215, 115)" : "rgb(145, 225, 255)";
+        ctx.fillText(tag, sx, sy);
+      }
+
+      // B) Primary Racer Gap-Calculation Callout Badge above the active lateral dimension line
+      if (gapDimVisible && gapDimScreenY >= topHudLimit && gapDimScreenY <= bottomHudLimit) {
+        const gapM = racerCalculatedGapUnits * UNIT_TO_METERS;
+        const bikeM = RACER_HALF_WIDTH * 2.0 * UNIT_TO_METERS;
+        const statusTag = racerGapPassable ? "OK" : "TIGHT";
+        const gapText = `GAP: ${nf(gapM, 1, 2)}m (BIKE ${nf(bikeM, 1, 2)}m ${statusTag})`;
+
+        setFont(10, "700");
+        const gw = ctx.measureText(gapText).width + 14;
+        const gh = 18;
+        const gx = gapDimScreenX - gw * 0.5;
+        const gy = gapDimScreenY - gh * 0.5 - 4;
+
+        roundRect(gx, gy, gw, gh, 5);
+        ctx.fillStyle = "rgba(10, 26, 24, 0.91)";
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = racerGapPassable ? "rgb(35, 255, 175)" : "rgb(255, 85, 65)";
+        ctx.stroke();
+
+        ctx.fillStyle = racerGapPassable ? "rgb(85, 255, 195)" : "rgb(255, 120, 105)";
+        ctx.textAlign = "center";
+        ctx.fillText(gapText, gapDimScreenX, gy + gh * 0.5);
+      }
+
+      // C) Live Left / Right Side-Clearance Readout while threading between vehicles
+      if (subGapVisible && subGapScreenY >= topHudLimit && subGapScreenY <= bottomHudLimit) {
+        const leftM = Math.max(0.0, racerLeftClearUnits * UNIT_TO_METERS);
+        const rightM = Math.max(0.0, racerRightClearUnits * UNIT_TO_METERS);
+        const subText = `L:${nf(leftM, 1, 2)}m | R:${nf(rightM, 1, 2)}m`;
+
+        setFont(9, "700");
+        const sw = ctx.measureText(subText).width + 10;
+        const sh = 15;
+
+        roundRect(subGapScreenX - sw * 0.5, subGapScreenY - sh * 0.5, sw, sh, 4);
+        ctx.fillStyle = "rgba(24, 20, 10, 0.88)";
+        ctx.fill();
+        ctx.lineWidth = 1.3;
+        ctx.strokeStyle = "rgb(255, 215, 65)";
+        ctx.stroke();
+
+        ctx.fillStyle = "rgb(255, 235, 110)";
+        ctx.textAlign = "center";
+        ctx.fillText(subText, subGapScreenX, subGapScreenY);
+      }
+    }
+
+    function drawVehicleTelemetryOverlays() {
+      const topHudLimit = sliderY[1] + sliderH[1] + 8;
+      const bottomHudLimit = (selectedVehicle !== -1) ? (dialCardY - 8) : (height - 12);
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      // 1. Regular bridge + approach road traffic vehicles
+      for (let i = 0; i < vehicleCount; i++) {
+        if (!vehVisible[i]) continue;
+
+        const sx = vehScreenX[i];
+        const sy = vehScreenY[i];
+        if (sy < topHudLimit || sy > bottomHudLimit) continue;
+
+        const kmh = vehicleSpeed[i] * speedToKmhScale;
+        const mps = kmh / 3.6;
+        const spdCol = getVehicleSpeedColor(vehicleSpeed[i], 245);
+        const isSel = (i === selectedVehicle);
+
+        if (showAllVehicleSpeeds || isSel) {
+          const spdText = `${nf(kmh, 1, 0)} km/h`;
+          setFont(isSel ? 12 : 10, "700");
+          const boxW = ctx.measureText(spdText).width + 12;
+          const boxH = isSel ? 20 : 17;
+          const bx = sx - boxW * 0.5;
+          const by = sy - 34;
+
+          roundRect(bx, by, boxW, boxH, 5);
+          ctx.fillStyle = "rgba(12, 20, 30, 0.84)";
+          ctx.fill();
+          ctx.lineWidth = isSel ? 2.0 : 1.2;
+          ctx.strokeStyle = isSel ? "rgb(255, 225, 65)" : rgbaStr(spdCol, 255);
+          ctx.stroke();
+
+          ctx.fillStyle = isSel ? "rgb(255, 235, 95)" : rgbaStr(spdCol, 255);
+          ctx.fillText(spdText, sx, by + boxH * 0.5);
+        }
+
+        if (showVehicleVectors || isSel) {
+          const tx = vecTipScreenX[i];
+          const ty = vecTipScreenY[i];
+          if (ty >= topHudLimit && ty <= bottomHudLimit) {
+            const dirTag = (vehicleDirection[i] === 1) ? "0° NB" : "180° SB";
+            const vecText = `${nf(mps, 1, 1)}m/s ${dirTag}`;
+
+            setFont(isSel ? 11 : 9, "600");
+            const vw = ctx.measureText(vecText).width + 10;
+            const vh = 15;
+
+            roundRect(tx - vw * 0.5, ty - vh - 4, vw, vh, 4);
+            ctx.fillStyle = "rgba(15, 24, 34, 0.77)";
+            ctx.fill();
+
+            ctx.fillStyle = isSel ? "rgb(255, 235, 85)" : "rgb(235, 245, 255)";
+            ctx.fillText(vecText, tx, ty - vh * 0.5 - 4);
+          }
+        }
+      }
+
+      // 2. Riverbank Underpass Road Vehicles
+      for (let i = 0; i < bankVehicleCount; i++) {
+        if (!bankVehVisible[i]) continue;
+
+        const sx = bankVehScreenX[i];
+        const sy = bankVehScreenY[i];
+        if (sy < topHudLimit || sy > bottomHudLimit) continue;
+
+        const globalId = BANK_VEH_ID_OFFSET + i;
+        const isSel = (selectedVehicle === globalId);
+        const kmh = bankVehSpeed[i] * speedToKmhScale;
+        const mps = kmh / 3.6;
+        const spdCol = getVehicleSpeedColor(bankVehSpeed[i], 245);
+
+        if (showAllVehicleSpeeds || isSel) {
+          const spdText = `${nf(kmh, 1, 0)} km/h`;
+          setFont(isSel ? 11 : 9, "700");
+          const boxW = ctx.measureText(spdText).width + 10;
+          const boxH = isSel ? 18 : 15;
+          const bx = sx - boxW * 0.5;
+          const by = sy - 28;
+
+          roundRect(bx, by, boxW, boxH, 4);
+          ctx.fillStyle = "rgba(12, 24, 28, 0.82)";
+          ctx.fill();
+          ctx.lineWidth = isSel ? 1.8 : 1.1;
+          ctx.strokeStyle = isSel ? "rgb(255, 225, 65)" : rgbaStr(spdCol, 255);
+          ctx.stroke();
+
+          ctx.fillStyle = isSel ? "rgb(255, 235, 95)" : rgbaStr(spdCol, 255);
+          ctx.fillText(spdText, sx, by + boxH * 0.5);
+        }
+
+        if (showVehicleVectors || isSel) {
+          const tx = bankVecTipScreenX[i];
+          const ty = bankVecTipScreenY[i];
+          if (ty >= topHudLimit && ty <= bottomHudLimit) {
+            const dirTag = (bankVehDir[i] === 1) ? "90° EB" : "270° WB";
+            const vecText = `${nf(mps, 1, 1)}m/s ${dirTag}`;
+
+            setFont(isSel ? 10 : 8, "600");
+            const vw = ctx.measureText(vecText).width + 8;
+            const vh = 14;
+
+            roundRect(tx - vw * 0.5, ty - vh - 3, vw, vh, 4);
+            ctx.fillStyle = "rgba(15, 24, 34, 0.75)";
+            ctx.fill();
+
+            ctx.fillStyle = isSel ? "rgb(255, 235, 85)" : "rgb(185, 250, 225)";
+            ctx.fillText(vecText, tx, ty - vh * 0.5 - 3);
+          }
+        }
+      }
+
+      // 3. High-Speed Sportbike Racer Overlay Badge & Vector Readout
+      if (racerVisible && racerScreenY >= topHudLimit && racerScreenY <= bottomHudLimit) {
+        const rKmh = racerSpeed * speedToKmhScale;
+        const rMps = rKmh / 3.6;
+        const isRacerSel = (selectedVehicle === RACER_ID);
+
+        if (showAllVehicleSpeeds || isRacerSel) {
+          const rSpdText = `RACER ${nf(rKmh, 1, 0)} km/h`;
+          setFont(isRacerSel ? 12 : 11, "700");
+          const boxW = ctx.measureText(rSpdText).width + 14;
+          const boxH = 20;
+          const bx = racerScreenX - boxW * 0.5;
+          const by = racerScreenY - 38;
+
+          roundRect(bx, by, boxW, boxH, 6);
+          ctx.fillStyle = "rgba(38, 14, 14, 0.90)";
+          ctx.fill();
+          ctx.lineWidth = 2.0;
+          ctx.strokeStyle = isRacerSel ? "rgb(255, 235, 65)" : "rgb(255, 95, 45)";
+          ctx.stroke();
+
+          ctx.fillStyle = isRacerSel ? "rgb(255, 240, 95)" : "rgb(255, 145, 95)";
+          ctx.fillText(rSpdText, racerScreenX, by + boxH * 0.5);
+        }
+
+        if (showVehicleVectors || isRacerSel) {
+          if (racerVecTipScreenY >= topHudLimit && racerVecTipScreenY <= bottomHudLimit) {
+            const deg = Math.round(degrees(racerYawAngle));
+            const signStr = (deg > 0) ? "+" : "";
+            const rVecText = `${nf(rMps, 1, 1)}m/s ${signStr}${deg}°`;
+
+            setFont(10, "600");
+            const vw = ctx.measureText(rVecText).width + 10;
+            const vh = 16;
+
+            roundRect(racerVecTipScreenX - vw * 0.5, racerVecTipScreenY - vh - 4, vw, vh, 4);
+            ctx.fillStyle = "rgba(32, 16, 18, 0.84)";
+            ctx.fill();
+
+            ctx.fillStyle = "rgb(255, 225, 95)";
+            ctx.fillText(rVecText, racerVecTipScreenX, racerVecTipScreenY - vh * 0.5 - 4);
+          }
+        }
+      }
+    }
+
+    function drawSelectedVehicleSpeedometer(idx) {
+      const isRacer = (idx === RACER_ID);
+      const isBankVeh = (idx >= BANK_VEH_ID_OFFSET);
+      const bIdx = idx - BANK_VEH_ID_OFFSET;
+
+      const rawSpd = isRacer ? racerSpeed : (isBankVeh ? bankVehSpeed[bIdx] : vehicleSpeed[idx]);
+      const kmh = rawSpd * speedToKmhScale;
+      const mps = kmh / 3.6;
+      const maxScaleKmh = isRacer ? 160.0 : 100.0;
+      const dialVal = constrain(displayedDialKmh, 0, maxScaleKmh);
+      const spdCol = getVehicleSpeedColor(rawSpd, 255);
+
+      // Main Speedometer HUD Card
+      roundRect(dialCardX, dialCardY, dialCardW, dialCardH, 16);
+      ctx.fillStyle = "rgba(14, 22, 32, 0.94)";
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = isRacer
+        ? "rgba(255, 105, 55, 0.94)"
+        : (isBankVeh ? "rgba(65, 245, 175, 0.92)" : "rgba(255, 215, 70, 0.90)");
+      ctx.stroke();
+
+      // Close [X] Button
+      ctx.beginPath();
+      ctx.arc(dialCloseX, dialCloseY, dialCloseR, 0, TWO_PI);
+      ctx.fillStyle = "rgba(35, 22, 26, 0.90)";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "rgb(255, 110, 95)";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(dialCloseX - 5, dialCloseY - 5);
+      ctx.lineTo(dialCloseX + 5, dialCloseY + 5);
+      ctx.moveTo(dialCloseX + 5, dialCloseY - 5);
+      ctx.lineTo(dialCloseX - 5, dialCloseY + 5);
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = "rgb(255, 220, 220)";
+      ctx.stroke();
+
+      // Analog Speedometer Dial Geometry (Left side of card)
+      const cx = dialCardX + 94;
+      const cy = dialCardY + 100;
+      const dialR = 68;
+      const startAng = radians(135);
+      const endAng = radians(405);
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, dialR + 6, 0, TWO_PI);
+      ctx.fillStyle = "rgb(10, 16, 24)";
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgb(85, 105, 125)";
+      ctx.stroke();
+
+      const arcR = dialR * 0.86;
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.arc(cx, cy, arcR, startAng, lerp(startAng, endAng, 0.45));
+      ctx.strokeStyle = "rgba(60, 215, 130, 0.75)";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, arcR, lerp(startAng, endAng, 0.45), lerp(startAng, endAng, 0.75));
+      ctx.strokeStyle = "rgba(255, 205, 45, 0.78)";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, arcR, lerp(startAng, endAng, 0.75), endAng);
+      ctx.strokeStyle = "rgba(255, 75, 55, 0.82)";
+      ctx.stroke();
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      setFont(9, "600");
+      const maxV = Math.floor(maxScaleKmh);
+      const stepV = isRacer ? 20 : 10;
+      const majorV = isRacer ? 40 : 20;
+
+      for (let v = 0; v <= maxV; v += stepV) {
+        const frac = v / maxScaleKmh;
+        const ang = lerp(startAng, endAng, frac);
+        const isMajor = (v % majorV === 0);
+        const rOuter = dialR - 3;
+        const rInner = isMajor ? (dialR - 13) : (dialR - 8);
+
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * rInner, cy + Math.sin(ang) * rInner);
+        ctx.lineTo(cx + Math.cos(ang) * rOuter, cy + Math.sin(ang) * rOuter);
+        ctx.lineWidth = isMajor ? 2.0 : 1.2;
+        ctx.strokeStyle = isMajor ? "rgb(245, 245, 245)" : "rgb(145, 145, 145)";
+        ctx.stroke();
+
+        if (isMajor) {
+          const rText = dialR - 23;
+          ctx.fillStyle = "rgb(220, 235, 245)";
+          ctx.fillText(String(v), cx + Math.cos(ang) * rText, cy + Math.sin(ang) * rText);
+        }
+      }
+
+      ctx.fillStyle = "rgb(150, 175, 195)";
+      setFont(9, "600");
+      ctx.fillText("km/h", cx, cy + 28);
+
+      const needleAng = lerp(startAng, endAng, dialVal / maxScaleKmh);
+      ctx.beginPath();
+      ctx.moveTo(cx - Math.cos(needleAng) * 10, cy - Math.sin(needleAng) * 10);
+      ctx.lineTo(cx + Math.cos(needleAng) * (dialR - 10), cy + Math.sin(needleAng) * (dialR - 10));
+      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = "rgb(255, 70, 55)";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, 7, 0, TWO_PI);
+      ctx.fillStyle = "rgb(240, 245, 250)";
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3, 0, TWO_PI);
+      ctx.fillStyle = "rgb(255, 75, 55)";
+      ctx.fill();
+
+      // Digital Telemetry Panel (Right side of card)
+      const infoX = dialCardX + 184;
+      const infoY = dialCardY + 16;
+      const maxInfoW = dialCardW - 216;
+
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillStyle = isRacer
+        ? "rgb(255, 135, 85)"
+        : (isBankVeh ? "rgb(85, 250, 185)" : "rgb(255, 220, 95)");
+      let headerStr;
+      if (isRacer) {
+        headerStr = "BIKE RACER #1  •  SUPERBIKE";
+      } else if (isBankVeh) {
+        headerStr = `BANK ROAD #${bIdx + 1}  •  ${getVehicleTypeName(bankVehType[bIdx])}`;
+      } else {
+        headerStr = `VEHICLE #${idx + 1}  •  ${getVehicleTypeName(vehicleType[idx])}`;
+      }
+      fitText(headerStr, maxInfoW, 13, "700");
+      ctx.fillText(headerStr, infoX, infoY);
+
+      ctx.fillStyle = rgbaStr(spdCol, 255);
+      setFont(26, "700");
+      ctx.fillText(`${nf(kmh, 1, 1)} km/h`, infoX, infoY + 20);
+
+      let dirDesc, laneDesc, gapDesc, stateDesc, stateCol;
+
+      if (isRacer) {
+        const yawDeg = degrees(racerYawAngle);
+        const turnTag = (yawDeg > 1.5) ? "WEAVING RIGHT" : ((yawDeg < -1.5) ? "WEAVING LEFT" : "STRAIGHT LINE");
+        const calcGapM = racerCalculatedGapUnits * UNIT_TO_METERS;
+        const midZM = racerCalculatedMidZ;
+        dirDesc = `${nf(yawDeg, 1, 1)}° (${turnTag})`;
+        laneDesc = `Z = ${nf(racerZ, 1, 1)}m  ->  MID Z = ${nf(midZM, 1, 1)}m`;
+        gapDesc = `CALC GAP   : ${nf(calcGapM, 1, 2)} m  (BIKE 1.20 m)`;
+        stateDesc = racerGapPassable ? "GAP VERIFIED - THREADING" : "SEEKING WIDER GAP";
+        stateCol = racerGapPassable ? color(65, 255, 180) : color(255, 145, 75);
+      } else if (isBankVeh) {
+        const sideName = (bankVehSide[bIdx] < 0) ? "SOUTH BANK ARCH" : "NORTH BANK ARCH";
+        dirDesc = (bankVehDir[bIdx] === 1) ? "+Z UNDER-ARCH (90° EB)" : "-Z UNDER-ARCH (270° WB)";
+        laneDesc = `${sideName} (Z = ${Math.trunc(bankVehZ[bIdx])} m)`;
+        gapDesc = `ARCH SPAN  : ${nf(getClearArchOpening(), 1, 1)} m CLEAR`;
+        const braking = (bankVehSpeed[bIdx] < bankVehBaseSpeed[bIdx] * 0.75);
+        stateDesc = braking ? "BRAKING (BANK TRAFFIC)" : "THREADING LAST PARABOLA";
+        stateCol = braking ? color(255, 145, 85) : color(85, 250, 185);
+      } else {
+        dirDesc = (vehicleDirection[idx] === 1) ? "+X BRIDGE (0° NORTHBOUND)" : "-X BRIDGE (180° SOUTHBOUND)";
+        laneDesc = `Z = ${Math.trunc(vehicleLane[idx])} m`;
+        gapDesc = `WIDTH      : ${nf(getVehicleHalfWidth(vehicleType[idx]) * 2.0 * UNIT_TO_METERS, 1, 2)} m`;
+        const braking = (vehicleSpeed[idx] < vehicleBaseSpeed[idx] * 0.75);
+        stateDesc = braking ? "BRAKING (TRAFFIC GAP)" : "CRUISING STEADY";
+        stateCol = braking ? color(255, 145, 85) : color(110, 240, 160);
+      }
+
+      ctx.fillStyle = "rgb(220, 235, 248)";
+      const r1 = `VECTOR |V| : ${nf(mps, 1, 2)} m/s  (${nf(rawSpd, 1, 2)} u/f)`;
+      const r2 = `DIRECTION  : ${dirDesc}`;
+      const r3 = `LANE POS   : ${laneDesc}`;
+      const r4 = gapDesc;
+      const r5 = `STATUS     : ${stateDesc}`;
+
+      fitText(r1, maxInfoW + 16, 11, "600");
+      ctx.fillText(r1, infoX, infoY + 56);
+      fitText(r2, maxInfoW + 16, 11, "600");
+      ctx.fillText(r2, infoX, infoY + 75);
+      fitText(r3, maxInfoW + 16, 11, "600");
+      ctx.fillText(r3, infoX, infoY + 94);
+      fitText(r4, maxInfoW + 16, 11, "600");
+      ctx.fillText(r4, infoX, infoY + 113);
+
+      ctx.fillStyle = rgbaStr(stateCol, 255);
+      fitText(r5, maxInfoW + 16, 11, "700");
+      ctx.fillText(r5, infoX, infoY + 132);
+    }
+
+    function drawLargeArchSliders() {
+      for (let s = 0; s < 2; s++) {
+        const sx = sliderX[s];
+        const sy = sliderY[s];
+        const sw = sliderW[s];
+        const sh = sliderH[s];
+        const isSelected = (activeSlider === s);
+
+        roundRect(sx, sy, sw, sh, 12);
+        ctx.fillStyle = "rgba(15, 25, 36, 0.89)";
+        ctx.fill();
+        ctx.lineWidth = isSelected ? 2.5 : 2.0;
+        ctx.strokeStyle = isSelected ? "rgb(255, 210, 75)" : "rgba(95, 120, 145, 0.78)";
+        ctx.stroke();
+
+        const norm = constrain(sliderNorm[s], 0.0, 1.0);
+
+        const titleLabel = (s === 0)
+          ? "PARABOLIC ARCH DISTANCE (PIER-TO-PIER SPAN)"
+          : "PARABOLIC ARCH RISE HEIGHT";
+
+        const valueLabel = (s === 0)
+          ? `${nf(spanLength, 1, 1)} m  (${archCount} Arches)`
+          : `${nf(archRise, 1, 1)} m`;
+
+        ctx.textBaseline = "top";
+        ctx.fillStyle = "rgb(210, 225, 240)";
+        ctx.textAlign = "left";
+        fitText(titleLabel, sw * 0.62, 12, "600");
+        ctx.fillText(titleLabel, sx + 18, sy + 9);
+
+        ctx.fillStyle = (s === 0) ? "rgb(255, 130, 105)" : "rgb(255, 215, 85)";
+        ctx.textAlign = "right";
+        fitText(valueLabel, sw * 0.34, 12, "700");
+        ctx.fillText(valueLabel, sx + sw - 18, sy + 9);
+
+        const trackX1 = sx + 26;
+        const trackX2 = sx + sw - 26;
+        const trackY = sy + 45;
+        const knobX = lerp(trackX1, trackX2, norm);
+
+        if (s === 0) {
+          ctx.strokeStyle = "rgba(110, 130, 150, 0.55)";
+          ctx.lineWidth = 2;
+          for (let count = 6; count <= 20; count += 2) {
+            const distVal = bridgeLength / count;
+            const tNorm = constrain((distVal - minArchDistance) / (maxArchDistance - minArchDistance), 0.0, 1.0);
+            const tx = lerp(trackX1, trackX2, tNorm);
+            ctx.beginPath();
+            ctx.moveTo(tx, trackY - 9);
+            ctx.lineTo(tx, trackY + 9);
+            ctx.stroke();
+          }
+        }
+
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(trackX1, trackY);
+        ctx.lineTo(trackX2, trackY);
+        ctx.lineWidth = 10;
+        ctx.strokeStyle = "rgb(55, 70, 88)";
+        ctx.stroke();
+
+        const activeTrackCol = (s === 0) ? color(255, 95, 70) : color(255, 195, 45);
+        ctx.beginPath();
+        ctx.moveTo(trackX1, trackY);
+        ctx.lineTo(knobX, trackY);
+        ctx.lineWidth = 10;
+        ctx.strokeStyle = rgbaStr(activeTrackCol, 255);
+        ctx.stroke();
+
+        if (isSelected) {
+          ctx.beginPath();
+          ctx.arc(knobX, trackY, 20, 0, TWO_PI);
+          ctx.fillStyle = rgbaStr(activeTrackCol, 75);
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.arc(knobX, trackY, isSelected ? 14 : 12, 0, TWO_PI);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(knobX, trackY, 6, 0, TWO_PI);
+        ctx.fillStyle = rgbaStr(activeTrackCol, 255);
+        ctx.fill();
+      }
+    }
+
+    function updateSliderFromMouse(s, mx) {
+      const trackX1 = sliderX[s] + 26;
+      const trackX2 = sliderX[s] + sliderW[s] - 26;
+      const norm = constrain((mx - trackX1) / (trackX2 - trackX1), 0.0, 1.0);
+      sliderNorm[s] = norm;
+
+      if (s === 0) {
+        const newDist = lerp(minArchDistance, maxArchDistance, norm);
+        updateBridgeArchSpacing(newDist);
+      } else if (s === 1) {
+        archRise = lerp(minArchRise, maxArchRise, norm);
+      }
+    }
+
+    // ============================================================
+    // TOUCH & MOUSE INTERACTION HANDLERS
+    // ============================================================
+    function handlePointerDown(px, py) {
+      previousMouseX = px;
+      previousMouseY = py;
+      dragging = false;
+      activeSlider = -1;
+
+      // Do not initiate slider drags when touching the GUI toggle button
+      if (px >= guiToggleX - 8 && px <= guiToggleX + guiToggleW + 8 &&
+          py >= guiToggleY - 8 && py <= guiToggleY + guiToggleH + 8) {
+        return;
+      }
+
+      if (guiVisible) {
+        for (let s = 0; s < 2; s++) {
+          if (px >= sliderX[s] - 14 && px <= sliderX[s] + sliderW[s] + 14 &&
+              py >= sliderY[s] - 10 && py <= sliderY[s] + sliderH[s] + 10) {
+            activeSlider = s;
+            updateSliderFromMouse(s, px);
+            return;
+          }
+        }
+      }
+    }
+
+    function handlePointerMove(px, py) {
+      if (activeSlider !== -1) {
+        updateSliderFromMouse(activeSlider, px);
+        return;
+      }
+
+      const dx = px - previousMouseX;
+      const dy = py - previousMouseY;
+
+      if (Math.abs(dx) + Math.abs(dy) > 3) {
+        dragging = true;
+      }
+
+      cameraYaw += dx * 0.006;
+      cameraPitch += dy * 0.004;
+      cameraPitch = constrain(cameraPitch, 0.08, 1.25);
+
+      previousMouseX = px;
+      previousMouseY = py;
+    }
+
+    function handlePointerUp(px, py) {
+      if (activeSlider !== -1) {
+        activeSlider = -1;
+        dragging = false;
+        return;
+      }
+
+      if (!dragging) {
+        // 0. Check Master HIDE GUI / SHOW GUI Toggle Button first
+        if (px >= guiToggleX - 8 && px <= guiToggleX + guiToggleW + 8 &&
+            py >= guiToggleY - 8 && py <= guiToggleY + guiToggleH + 8) {
+          guiVisible = !guiVisible;
+          activeSlider = -1;
+          dragging = false;
+          return;
+        }
+
+        // When GUI is hidden, tapping anywhere on the 3D scene toggles Pause/Resume
+        if (!guiVisible) {
+          simulationRunning = !simulationRunning;
+          dragging = false;
+          return;
+        }
+
+        // 1. Check Speedometer Dial close button or card tap when open
+        if (selectedVehicle !== -1) {
+          if (dist(px, py, dialCloseX, dialCloseY) <= dialCloseR + 14) {
+            selectedVehicle = -1;
+            dragging = false;
+            return;
+          }
+          if (px >= dialCardX && px <= dialCardX + dialCardW &&
+              py >= dialCardY && py <= dialCardY + dialCardH) {
+            dragging = false;
+            return;
+          }
+        }
+
+        // 2. Check all 10 HUD buttons
+        for (let i = 0; i < 10; i++) {
+          if (px >= btnX[i] && px <= btnX[i] + btnW[i] &&
+              py >= btnY[i] && py <= btnY[i] + btnH[i]) {
+            handleButtonPress(i);
+            dragging = false;
+            return;
+          }
+        }
+
+        // 3. Check if user touched Sportbike Racer, bridge vehicle, or riverbank road vehicle
+        let closestVeh = -1;
+        let minHitDist = 58.0;
+
+        if (racerVisible) {
+          const dr = dist(px, py, racerScreenX, racerScreenY);
+          if (dr < 64.0) {
+            minHitDist = dr;
+            closestVeh = RACER_ID;
+          }
+        }
+
+        for (let i = 0; i < vehicleCount; i++) {
+          if (!vehVisible[i]) continue;
+          const d = dist(px, py, vehScreenX[i], vehScreenY[i]);
+          if (d < minHitDist) {
+            minHitDist = d;
+            closestVeh = i;
+          }
+        }
+
+        for (let i = 0; i < bankVehicleCount; i++) {
+          if (!bankVehVisible[i]) continue;
+          const d = dist(px, py, bankVehScreenX[i], bankVehScreenY[i]);
+          if (d < minHitDist) {
+            minHitDist = d;
+            closestVeh = BANK_VEH_ID_OFFSET + i;
+          }
+        }
+
+        if (closestVeh !== -1) {
+          selectedVehicle = closestVeh;
+          if (closestVeh === RACER_ID) {
+            displayedDialKmh = racerSpeed * speedToKmhScale;
+          } else if (closestVeh >= BANK_VEH_ID_OFFSET) {
+            displayedDialKmh = bankVehSpeed[closestVeh - BANK_VEH_ID_OFFSET] * speedToKmhScale;
+          } else {
+            displayedDialKmh = vehicleSpeed[closestVeh] * speedToKmhScale;
+          }
+          dragging = false;
+          return;
+        }
+
+        // 4. Otherwise tap empty 3D scene to Pause / Resume simulation
+        simulationRunning = !simulationRunning;
+      }
+      dragging = false;
+    }
+
+    function handleButtonPress(index) {
+      if (index === 0) showStreamlines = !showStreamlines;
+      if (index === 1) showStreaklines = !showStreaklines;
+      if (index === 2) showPathlines = !showPathlines;
+      if (index === 3) showFlowlines = !showFlowlines;
+
+      if (index === 4) {
+        flowRegime = 0;
+        initializeRiverFlow();
+      }
+      if (index === 5) {
+        flowRegime = 1;
+        initializeRiverFlow();
+      }
+      if (index === 6) {
+        flowRegime = 2;
+        initializeRiverFlow();
+      }
+
+      if (index === 7) showAllVehicleSpeeds = !showAllVehicleSpeeds;
+      if (index === 8) showVehicleVectors = !showVehicleVectors;
+      if (index === 9) showGapDimensions = !showGapDimensions;
+    }
+
+    // Keyboard shortcut ('H' to toggle GUI visibility)
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "h" || e.key === "H") {
+        guiVisible = !guiVisible;
+        activeSlider = -1;
+      }
+    });
+
+    // Mouse Listeners
+    let isMouseDown = false;
+    hudCanvas.addEventListener("mousedown", (e) => {
+      isMouseDown = true;
+      handlePointerDown(e.clientX, e.clientY);
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!isMouseDown) return;
+      handlePointerMove(e.clientX, e.clientY);
+    });
+    window.addEventListener("mouseup", (e) => {
+      if (!isMouseDown) return;
+      isMouseDown = false;
+      handlePointerUp(e.clientX, e.clientY);
+    });
+    hudCanvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      cameraDistance = constrain(cameraDistance + e.deltaY * 0.8, 650, 3200);
+    }, { passive: false });
+
+    // Touch Listeners (Single-finger drag/tap + Two-finger pinch zoom)
+    let lastTouchX = 0;
+    let lastTouchY = 0;
+    hudCanvas.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      if (e.touches.length === 2) {
+        initialPinchDist = dist(
+          e.touches[0].clientX, e.touches[0].clientY,
+          e.touches[1].clientX, e.touches[1].clientY
+        );
+        initialPinchCamDist = cameraDistance;
+        dragging = true;
+      } else if (e.touches.length === 1) {
+        initialPinchDist = null;
+        lastTouchX = e.touches[0].clientX;
+        lastTouchY = e.touches[0].clientY;
+        handlePointerDown(lastTouchX, lastTouchY);
+      }
+    }, { passive: false });
+
+    hudCanvas.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      if (e.touches.length === 2 && initialPinchDist !== null) {
+        const curDist = dist(
+          e.touches[0].clientX, e.touches[0].clientY,
+          e.touches[1].clientX, e.touches[1].clientY
+        );
+        if (curDist > 10) {
+          cameraDistance = constrain(initialPinchCamDist * (initialPinchDist / curDist), 650, 3200);
+        }
+        dragging = true;
+      } else if (e.touches.length === 1) {
+        lastTouchX = e.touches[0].clientX;
+        lastTouchY = e.touches[0].clientY;
+        handlePointerMove(lastTouchX, lastTouchY);
+      }
+    }, { passive: false });
+
+    hudCanvas.addEventListener("touchend", (e) => {
+      e.preventDefault();
+      if (e.touches.length === 0) {
+        if (initialPinchDist === null) {
+          handlePointerUp(lastTouchX, lastTouchY);
+        }
+        initialPinchDist = null;
+        dragging = false;
+      }
+    }, { passive: false });
+
+    // Start Simulation
+    setup();
+  </script>
+</body>
+</html>
